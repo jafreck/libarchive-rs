@@ -11,5 +11,8 @@ libarchive-engine = { workspace = true }
 libarchive-entry = { workspace = true }
 libarchive-filters = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["process"] }
+
 [lints]
 workspace = true

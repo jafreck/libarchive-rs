@@ -420,6 +420,7 @@ dependencies = [
  "libarchive-engine",
  "libarchive-entry",
  "libarchive-filters",
+ "rustix",
 ]
 
 [[package]]
