@@ -2123,107 +2123,50 @@ impl XarReadFormat {
                 ));
             }
         } else {
+            // Mirror C `xar_read_header` + `rd_contents` (`archive_read_support_format_xar.c`):
+            // perform a single read-ahead (`__archive_read_ahead(a, 1)`) and single
+            // decompression step (bounded to `OUTBUFF_SIZE` for compressed codecs)
+            // without advancing `self.offset`, then verify `outbytes == xattr.size`.
+            let avail = ctx.peek(1)?;
+            if avail.is_empty() {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_MISC,
+                    "Truncated archive file",
+                ));
+            }
+            let take = avail.len().min(xattr.length.min(MAX_XATTR_SIZE) as usize);
             match xattr.encoding {
                 XarEncoding::None => {
-                    if xattr.length != xattr.size {
-                        return Err(ArchiveError::fatal(
-                            ARCHIVE_ERRNO_MISC,
-                            "Decompressed size error",
-                        ));
-                    }
-                    let mut rem = xattr.length;
-                    let mut scratch = [0u8; 16 * 1024];
-                    while rem > 0 {
-                        let want = (rem as usize).min(scratch.len());
-                        let n = ctx.read_into(&mut scratch[..want])?;
-                        if n == 0 {
-                            return Err(ArchiveError::fatal(
-                                ARCHIVE_ERRNO_MISC,
-                                "Truncated archive file",
-                            ));
-                        }
-                        self.offset = self.offset.checked_add(n as u64).ok_or_else(|| {
-                            ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "Stream offset overflow")
-                        })?;
-                        rem -= n as u64;
-                        sums.update_archived(&scratch[..n]);
-                        sums.update_extracted(&scratch[..n]);
-                        out.extend_from_slice(&scratch[..n]);
-                    }
+                    let slice = &avail[..take];
+                    sums.update_archived(slice);
+                    sums.update_extracted(slice);
+                    out.extend_from_slice(slice);
                 }
                 XarEncoding::Zlib => {
                     let mut inflate = InflateState::new_zlib();
-                    let mut rem = xattr.length;
-                    let mut chunk = [0u8; 16 * 1024];
-                    let mut finished = false;
-                    while !finished {
-                        let step = if rem > 0 {
-                            let avail = ctx.peek(1)?;
-                            if avail.is_empty() {
-                                return Err(ArchiveError::fatal(
-                                    ARCHIVE_ERRNO_MISC,
-                                    "Truncated archive file",
-                                ));
-                            }
-                            let take = avail.len().min(rem.min(OUTBUFF_SIZE as u64) as usize);
-                            let input = &avail[..take];
-                            let s = inflate.decompress(input, &mut chunk, false).map_err(|e| {
-                                ArchiveError::fatal(
-                                    ARCHIVE_ERRNO_MISC,
-                                    format!("File decompression failed: {e}"),
-                                )
-                            })?;
-                            if s.consumed > 0 {
-                                sums.update_archived(&input[..s.consumed]);
-                                ctx.consume(s.consumed as u64)?;
-                                self.offset = self
-                                    .offset
-                                    .checked_add(s.consumed as u64)
-                                    .ok_or_else(|| {
-                                        ArchiveError::fatal(
-                                            ARCHIVE_ERRNO_FILE_FORMAT,
-                                            "Stream offset overflow",
-                                        )
-                                    })?;
-                                rem -= s.consumed as u64;
-                            }
-                            s
-                        } else {
-                            inflate.decompress(&[], &mut chunk, true).map_err(|e| {
-                                ArchiveError::fatal(
-                                    ARCHIVE_ERRNO_MISC,
-                                    format!("File decompression failed: {e}"),
-                                )
-                            })?
-                        };
-
-                        if step.produced > 0 {
-                            if (out.len() as u64).saturating_add(step.produced as u64) > xattr.size
-                            {
-                                return Err(ArchiveError::fatal(
-                                    ARCHIVE_ERRNO_MISC,
-                                    "Decompressed size error",
-                                ));
-                            }
-                            sums.update_extracted(&chunk[..step.produced]);
-                            out.extend_from_slice(&chunk[..step.produced]);
-                        }
-                        if step.finished {
-                            finished = true;
-                        } else if step.consumed == 0 && step.produced == 0 {
-                            return Err(ArchiveError::fatal(
-                                ARCHIVE_ERRNO_FILE_FORMAT,
-                                "XAR decompressor made no progress",
-                            ));
-                        }
+                    let mut chunk = vec![0u8; OUTBUFF_SIZE];
+                    let input = &avail[..take];
+                    let step = inflate.decompress(input, &mut chunk, false).map_err(|e| {
+                        ArchiveError::fatal(
+                            ARCHIVE_ERRNO_MISC,
+                            format!("File decompression failed: {e}"),
+                        )
+                    })?;
+                    if step.consumed == 0 && step.produced == 0 {
+                        return Err(ArchiveError::fatal(
+                            ARCHIVE_ERRNO_FILE_FORMAT,
+                            "XAR decompressor made no progress",
+                        ));
                     }
-                    if rem > 0 {
-                        // Drain any trailing bytes within the declared archived length into a_sum.
-                        self.drain_to_checksum(ctx, rem, &mut sums)?;
+                    if step.consumed > 0 {
+                        sums.update_archived(&input[..step.consumed]);
+                    }
+                    if step.produced > 0 {
+                        sums.update_extracted(&chunk[..step.produced]);
+                        out.extend_from_slice(&chunk[..step.produced]);
                     }
                 }
                 XarEncoding::Bzip2 | XarEncoding::Lzma | XarEncoding::Xz => {
-                    // Xattrs are bounded to MAX_XATTR_SIZE; cap compressed size too.
                     let max_comp = MAX_XATTR_SIZE.saturating_add(64 * 1024);
                     if xattr.length > max_comp {
                         return Err(ArchiveError::fatal(
@@ -2231,11 +2174,12 @@ impl XarReadFormat {
                             "Compressed extended attribute exceeds maximum allowed size",
                         ));
                     }
-                    let compressed = self.read_exact_archived(ctx, xattr.length, &mut sums)?;
+                    let compressed = avail[..take].to_vec();
+                    sums.update_archived(&compressed);
                     self.decompress_inline_into(
                         xattr.encoding,
                         compressed,
-                        xattr.size,
+                        xattr.size.min(OUTBUFF_SIZE as u64),
                         &mut out,
                         &mut sums,
                     )?;
@@ -4237,5 +4181,62 @@ mod tests {
         assert_eq!(entry.xattrs().len(), 1);
         assert_eq!(entry.xattrs()[0].name.as_bytes(), b"user.empty");
         assert!(entry.xattrs()[0].value.is_empty());
+    }
+
+    #[test]
+    fn xattr_single_shot_rd_contents_and_non_consuming_offset_parity() {
+        // 1. Truncated zlib <ea> fails immediately with "Decompressed size error"
+        //    (matching C `xar_read_header` + single-shot `rd_contents`).
+        let ea_plain = b"extended attribute payload for truncation test";
+        let ea_comp = zlib_compress(ea_plain, 6).unwrap();
+        assert!(ea_comp.len() > 12);
+        let toc = format!(
+            "<xar><toc><file id=\"1\">\
+                <name>ea_trunc.txt</name><type>file</type><mode>0644</mode>\
+                <ea id=\"1\">\
+                    <name>user.trunc</name>\
+                    <offset>0</offset><length>{len}</length><size>{sz}</size>\
+                    <encoding style=\"application/x-gzip\"/>\
+                </ea>\
+            </file></toc></xar>",
+            len = ea_comp.len(),
+            sz = ea_plain.len()
+        );
+        let full = build_xar(&toc, CksumAlg::None, &ea_comp);
+        let truncated = &full[..full.len() - 9];
+        let mut r_trunc = open_xar(truncated);
+        let err = r_trunc.next_header().unwrap_err();
+        assert!(err.is_fatal());
+        assert!(
+            err.to_string().contains("Decompressed size error"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Two <ea> entries sharing offset 0 succeed even on a non-seekable stream
+        //    because reading an <ea> peeks without consuming `used` (matching C).
+        let toc_shared = format!(
+            "<xar><toc><file id=\"1\">\
+                <name>ea_shared.txt</name><type>file</type><mode>0644</mode>\
+                <ea id=\"1\">\
+                    <name>user.a</name>\
+                    <offset>0</offset><length>{len}</length><size>{sz}</size>\
+                    <encoding style=\"application/x-gzip\"/>\
+                </ea>\
+                <ea id=\"2\">\
+                    <name>user.b</name>\
+                    <offset>0</offset><length>{len}</length><size>{sz}</size>\
+                    <encoding style=\"application/x-gzip\"/>\
+                </ea>\
+            </file></toc></xar>",
+            len = ea_comp.len(),
+            sz = ea_plain.len()
+        );
+        let shared = build_xar(&toc_shared, CksumAlg::None, &ea_comp);
+        let mut r_shared = open_xar_unseekable(&shared, 4096);
+        let (entry, st) = r_shared.next_header().unwrap().unwrap();
+        assert_eq!(st, ArchiveStatus::Ok);
+        assert_eq!(entry.xattrs().len(), 2);
+        assert_eq!(entry.xattrs()[0].value, ea_plain);
+        assert_eq!(entry.xattrs()[1].value, ea_plain);
     }
 }
