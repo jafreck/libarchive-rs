@@ -6,7 +6,7 @@ license.workspace = true
 description = "Shared safe-Rust CLI frontend utilities for bsdtar, bsdcpio, bsdcat, and bsdunzip."
 
 [dependencies]
-rustix = { workspace = true, features = ["fs", "stdio", "termios"] }
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 zeroize = { workspace = true }
 
 [lints]
