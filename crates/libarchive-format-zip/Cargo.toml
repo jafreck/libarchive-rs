@@ -12,6 +12,8 @@ libarchive-engine = { workspace = true }
 libarchive-entry = { workspace = true }
 libarchive-filters = { workspace = true }
 libarchive-ppmd = { workspace = true }
+lzma-rust2 = { workspace = true }
+ruzstd = { workspace = true }
 
 [lints]
 workspace = true

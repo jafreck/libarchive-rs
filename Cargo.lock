@@ -466,6 +466,8 @@ dependencies = [
  "libarchive-entry",
  "libarchive-filters",
  "libarchive-ppmd",
+ "lzma-rust2",
+ "ruzstd",
 ]
 
 [[package]]
