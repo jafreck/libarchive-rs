@@ -7,7 +7,7 @@ description = "Foundational safe-Rust core types, error codes, option parsing, c
 
 [dependencies]
 encoding_rs = { workspace = true }
-rustix = { workspace = true, features = ["process"] }
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [lints]
 workspace = true
