@@ -2106,14 +2106,23 @@ impl XarReadFormat {
             ));
         }
 
-        if xattr.length > 0 {
-            self.move_reading_point(ctx, xattr.offset)?;
-        }
+        // Always move to `xattr.offset` and verify at least 1 byte is readable
+        // (matching `move_reading_point` + `rd_contents` -> `__archive_read_ahead(a, 1)`
+        // in `archive_read_support_format_xar.c`, even when `xattr.length == 0`).
+        self.move_reading_point(ctx, xattr.offset)?;
 
         let mut sums = ChecksumPair::new(xattr.a_sum.alg, xattr.e_sum.alg);
         let mut out = Vec::with_capacity((xattr.size as usize).min(OUTBUFF_SIZE));
 
-        if xattr.length > 0 {
+        if xattr.length == 0 {
+            let avail = ctx.peek(1)?;
+            if avail.is_empty() {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_MISC,
+                    "Truncated archive file",
+                ));
+            }
+        } else {
             match xattr.encoding {
                 XarEncoding::None => {
                     if xattr.length != xattr.size {
@@ -4202,5 +4211,31 @@ mod tests {
         assert_eq!(entry_utf8.mtime(), expected_midnight);
         assert_eq!(entry_utf8.atime(), expected_midnight);
         assert_eq!(entry_utf8.ctime(), expected_midnight);
+    }
+
+    #[test]
+    fn empty_xattr_at_eof_rejected_as_truncated() {
+        let toc = "<xar><toc><file id=\"1\">\
+            <name>ea_eof.txt</name><type>file</type><mode>0644</mode>\
+            <ea id=\"1\">\
+                <name>user.empty</name>\
+                <offset>0</offset><length>0</length><size>0</size>\
+                <encoding style=\"application/octet-stream\"/>\
+            </ea>\
+        </file></toc></xar>";
+        // Heap is empty, so moving to offset 0 and peeking 1 byte hits EOF (matching C).
+        let arc_eof = build_xar(toc, CksumAlg::None, &[]);
+        let mut r_eof = open_xar(&arc_eof);
+        let err = r_eof.next_header().unwrap_err();
+        assert!(err.is_fatal());
+
+        // With at least 1 byte in the heap, empty xattr succeeds.
+        let arc_ok = build_xar(toc, CksumAlg::None, &[0u8]);
+        let mut r_ok = open_xar(&arc_ok);
+        let (entry, st) = r_ok.next_header().unwrap().unwrap();
+        assert_eq!(st, ArchiveStatus::Ok);
+        assert_eq!(entry.xattrs().len(), 1);
+        assert_eq!(entry.xattrs()[0].name.as_bytes(), b"user.empty");
+        assert!(entry.xattrs()[0].value.is_empty());
     }
 }
