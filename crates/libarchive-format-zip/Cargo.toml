@@ -1,0 +1,17 @@
+[package]
+name = "libarchive-format-zip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ZIP and ZIP64 streaming and seekable ReadFormat and WriteFormat implementations."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-crypto = { workspace = true }
+libarchive-engine = { workspace = true }
+libarchive-entry = { workspace = true }
+libarchive-filters = { workspace = true }
+libarchive-ppmd = { workspace = true }
+
+[lints]
+workspace = true

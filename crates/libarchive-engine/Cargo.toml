@@ -1,0 +1,16 @@
+[package]
+name = "libarchive-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Generic streaming ArchiveReader and ArchiveWriter state machines and ReadFormat/WriteFormat traits."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-disk = { workspace = true }
+libarchive-entry = { workspace = true }
+libarchive-filters = { workspace = true }
+rustix = { workspace = true, features = ["fs", "stdio"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+[package]
+name = "libarchive-ppmd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Safe pure-Rust PPMd7 and PPMd8 range coders and statistical models."
+
+[dependencies]
+
+[lints]
+workspace = true

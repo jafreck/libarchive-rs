@@ -1,0 +1,1 @@
+//! Module `subst` in `bsdtar`.

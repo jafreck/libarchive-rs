@@ -1,0 +1,13 @@
+[package]
+name = "libarchive-match"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ArchiveMatch entry filtering engine for path globs, timestamps, and ownership."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-entry = { workspace = true }
+
+[lints]
+workspace = true

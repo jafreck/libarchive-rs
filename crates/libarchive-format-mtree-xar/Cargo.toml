@@ -1,0 +1,17 @@
+[package]
+name = "libarchive-format-mtree-xar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Mtree v1/v2 and XAR v1 ReadFormat and WriteFormat implementations."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-crypto = { workspace = true }
+libarchive-engine = { workspace = true }
+libarchive-entry = { workspace = true }
+libarchive-filters = { workspace = true }
+quick-xml = { workspace = true }
+
+[lints]
+workspace = true

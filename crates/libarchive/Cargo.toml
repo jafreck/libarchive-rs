@@ -1,0 +1,24 @@
+[package]
+name = "libarchive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Unified safe-Rust libarchive 3.8.12 streaming archive library facade."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-disk = { workspace = true }
+libarchive-engine = { workspace = true }
+libarchive-entry = { workspace = true }
+libarchive-filters = { workspace = true }
+libarchive-format-7zip = { workspace = true }
+libarchive-format-cpio-ar = { workspace = true }
+libarchive-format-iso9660 = { workspace = true }
+libarchive-format-legacy = { workspace = true }
+libarchive-format-mtree-xar = { workspace = true }
+libarchive-format-tar = { workspace = true }
+libarchive-format-zip = { workspace = true }
+libarchive-match = { workspace = true }
+
+[lints]
+workspace = true

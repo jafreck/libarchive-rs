@@ -1,0 +1,13 @@
+[package]
+name = "bsdcat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "bsdcat CLI frontend routed through libarchive and libarchive-fe."
+
+[dependencies]
+libarchive = { workspace = true }
+libarchive-fe = { workspace = true }
+
+[lints]
+workspace = true

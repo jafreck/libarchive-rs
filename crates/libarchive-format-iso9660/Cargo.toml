@@ -1,0 +1,15 @@
+[package]
+name = "libarchive-format-iso9660"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ISO9660 (ECMA-119), Rock Ridge, Joliet, and El Torito ReadFormat and WriteFormat implementations."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-engine = { workspace = true }
+libarchive-entry = { workspace = true }
+libarchive-filters = { workspace = true }
+
+[lints]
+workspace = true

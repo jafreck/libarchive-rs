@@ -1,0 +1,17 @@
+[package]
+name = "libarchive-format-legacy"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only archive format readers for CAB, LHA/LZH, RAR4, and RAR5."
+
+[dependencies]
+libarchive-core = { workspace = true }
+libarchive-crypto = { workspace = true }
+libarchive-engine = { workspace = true }
+libarchive-entry = { workspace = true }
+libarchive-filters = { workspace = true }
+libarchive-ppmd = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,1 @@
+//! Module `ext` in `libarchive`.
