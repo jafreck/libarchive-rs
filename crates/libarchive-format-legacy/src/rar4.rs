@@ -5287,6 +5287,7 @@ impl Rar4ReadFormat {
         self.filters.filter_start = i64::MAX;
 
         // Decompress the filter input block [start..expected_end) into LZSS window.
+        let started_in_ppmd = self.is_ppmd_block;
         let mut table_switches = 0usize;
         while self.lzss.position < expected_end {
             if self.start_new_table {
@@ -5298,6 +5299,12 @@ impl Rar4ReadFormat {
                     ));
                 }
                 self.parse_codes_v29(ctx)?;
+                if !started_in_ppmd && self.is_ppmd_block {
+                    return Err(ArchiveError::failed(
+                        ARCHIVE_ERRNO_FILE_FORMAT,
+                        "Bad RAR file data: filter block was not fully decompressed",
+                    ));
+                }
             }
             if self.is_ppmd_block {
                 let sym = self.ppmd_decode_symbol(ctx)?;
@@ -5338,7 +5345,7 @@ impl Rar4ReadFormat {
             } else {
                 let mut tend = expected_end;
                 self.expand_v29(ctx, &mut tend)?;
-                if self.lzss.position < expected_end && !self.is_ppmd_block {
+                if tend != expected_end || self.lzss.position < expected_end {
                     return Err(ArchiveError::failed(
                         ARCHIVE_ERRNO_FILE_FORMAT,
                         "Bad RAR file data: filter block was not fully decompressed",

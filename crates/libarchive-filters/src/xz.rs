@@ -614,17 +614,27 @@ impl ReadFilter for XzReadFilter<'_> {
         if self.eof || dst.is_empty() {
             return Ok(0);
         }
-        match self.reader.read(dst) {
-            Ok(0) => {
-                self.eof = true;
-                Ok(0)
-            }
-            Ok(n) => Ok(n),
-            Err(err) => {
-                self.failed = true;
-                Err(map_lzma_io_error(err))
+        // Fill `dst` until full or true stream EOF, matching `xz_filter_read()`
+        // in `archive_read_support_filter_xz.c`, so truncated XZ stream footers
+        // and trailing CRC/index errors are detected even when the logical
+        // payload fits within a single output block.
+        let mut written = 0usize;
+        while written < dst.len() && !self.eof {
+            match self.reader.read(&mut dst[written..]) {
+                Ok(0) => {
+                    self.eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    written += n;
+                }
+                Err(err) => {
+                    self.failed = true;
+                    return Err(map_lzma_io_error(err));
+                }
             }
         }
+        Ok(written)
     }
 
     fn close(&mut self) -> ArchiveResult<()> {
@@ -791,17 +801,23 @@ impl ReadFilter for LzmaReadFilter<'_> {
         }
 
         if let LzmaReadState::Active(ref mut reader) = self.state {
-            match reader.read(dst) {
-                Ok(0) => {
-                    self.state = LzmaReadState::Eof;
-                    Ok(0)
-                }
-                Ok(n) => Ok(n),
-                Err(err) => {
-                    self.state = LzmaReadState::Failed;
-                    Err(map_lzma_io_error(err))
+            let mut written = 0usize;
+            while written < dst.len() {
+                match reader.read(&mut dst[written..]) {
+                    Ok(0) => {
+                        self.state = LzmaReadState::Eof;
+                        break;
+                    }
+                    Ok(n) => {
+                        written += n;
+                    }
+                    Err(err) => {
+                        self.state = LzmaReadState::Failed;
+                        return Err(map_lzma_io_error(err));
+                    }
                 }
             }
+            Ok(written)
         } else {
             Ok(0)
         }

@@ -310,25 +310,6 @@ impl ZisofsState {
         self.block_avail = 0;
         self.stream_finished = false;
     }
-
-    /// Returns `true` if initialized and another zero-length sparse block
-    /// pointer pair remains at the current `pz_offset`.
-    fn has_pending_zero_block(&self) -> bool {
-        if !self.pz || !self.initialized || self.block_avail != 0 {
-            return false;
-        }
-        if self.block_off.saturating_add(8) > self.block_pointers_size {
-            return false;
-        }
-        let Some(bst) = le32dec(&self.block_pointers[self.block_off..self.block_off + 4]) else {
-            return false;
-        };
-        let Some(bed) = le32dec(&self.block_pointers[self.block_off + 4..self.block_off + 8])
-        else {
-            return false;
-        };
-        u64::from(bst) == self.pz_offset && bed == bst
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2409,12 +2390,6 @@ impl ReadFormat for Iso9660ReadFormat {
         ctx: &mut ReadContext<'_>,
         buf: &mut Vec<u8>,
     ) -> ArchiveResult<ReadDataStatus> {
-        // Handle trailing sparse zero blocks in a zisofs entry even after all
-        // compressed bytes have been consumed.
-        if self.entry_bytes_remaining == 0 && self.entry_zisofs.has_pending_zero_block() {
-            return self.zisofs_read_data(ctx, buf);
-        }
-
         while self.entry_bytes_remaining == 0 {
             let Some(fid) = self.entry_content_file else {
                 buf.clear();

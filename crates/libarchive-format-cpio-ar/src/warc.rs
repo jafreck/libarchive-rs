@@ -515,9 +515,10 @@ impl ReadFormat for WarcReadFormat {
             };
 
             // Update archive format metadata.
+            // Upstream `archive_read_support_format_warc.c` sets `archive_format`
+            // to `ARCHIVE_FORMAT_WARC` and leaves `archive_format_name` unset (NULL).
             if ver != self.pver || ctx.format() != FormatCode::WARC {
-                let fmt_name = format!("WARC/{}.{}", ver / 10_000, (ver % 10_000) / 100);
-                ctx.set_format(FormatCode::WARC, fmt_name);
+                ctx.set_format_code(FormatCode::WARC);
                 self.pver = ver;
             }
 
@@ -1101,7 +1102,7 @@ mod tests {
 
         let (e1, _) = reader.next_header().unwrap().unwrap();
         assert_eq!(reader.format(), FormatCode::WARC);
-        assert_eq!(reader.format_name(), Some("WARC/1.1"));
+        assert_eq!(reader.format_name(), None);
         assert_eq!(e1.pathname(), Some("path/page.html"));
         assert_eq!(e1.size(), 13);
         assert_eq!(e1.ctime(), 1_700_000_000);
@@ -1293,7 +1294,8 @@ mod tests {
         reader.open_memory(&stream).unwrap();
 
         let (entry, _) = reader.next_header().unwrap().unwrap();
-        assert_eq!(reader.format_name(), Some("WARC/0.12"));
+        assert_eq!(reader.format(), FormatCode::WARC);
+        assert_eq!(reader.format_name(), None);
         assert_eq!(entry.pathname(), Some("big.bin"));
         assert_eq!(entry.size(), payload.len() as i64);
 

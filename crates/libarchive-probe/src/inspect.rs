@@ -8,9 +8,8 @@ use std::io::Write;
 use std::path::Path;
 
 use libarchive::{
-    ArchiveEntry, ArchiveReader, ArchiveReaderExt, ArchiveStatus, DataBlock, OpenOptions, AE_IFREG,
-    ARCHIVE_ENTRY_ACL_STYLE_SEPARATOR_COMMA, ARCHIVE_ENTRY_ACL_TYPE_ACCESS,
-    ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, ARCHIVE_ENTRY_ACL_TYPE_NFS4,
+    ArchiveEntry, ArchiveReader, ArchiveReaderExt, ArchiveStatus, DataBlock, OpenOptions,
+    ARCHIVE_ENTRY_ACL_TYPE_ACCESS, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT,
 };
 use libarchive_crypto::{to_hex_lower, Sha256Hasher};
 
@@ -206,10 +205,7 @@ fn snapshot_reader_meta(reader: &ArchiveReader<'_>, out: &mut InspectOutput) {
     let code = reader.format();
     if !code.is_none() || out.format_code == 0 {
         out.format_code = code.code();
-        out.format = reader
-            .format_name()
-            .map(str::to_owned)
-            .or_else(|| code.default_name().map(str::to_owned));
+        out.format = reader.format_name().map(str::to_owned);
     }
     let filters: Vec<String> = reader
         .active_filter_names()
@@ -300,12 +296,16 @@ fn run_inspect(args: &InspectArgs) -> InspectOutput {
                 snapshot_reader_meta(&reader, &mut output);
                 let mut inspected = extract_entry_metadata(&mut entry);
 
-                let should_read_data = !args.skip_data
-                    && entry.filetype() == AE_IFREG
-                    && (!entry.hardlink_is_set() || entry.size() > 0);
+                let should_read_data = !args.skip_data;
 
                 if should_read_data {
-                    match hash_entry_data(&mut reader, &mut total_expanded, args.max_expand_bytes) {
+                    let has_sparse = !inspected.sparse.is_empty();
+                    match hash_entry_data(
+                        &mut reader,
+                        has_sparse,
+                        &mut total_expanded,
+                        args.max_expand_bytes,
+                    ) {
                         Ok((bytes, sha)) => {
                             inspected.data_bytes = Some(bytes);
                             inspected.sha256 = Some(sha);
@@ -410,44 +410,16 @@ fn extract_entry_metadata(entry: &mut ArchiveEntry) -> InspectedEntry {
     let is_metadata_encrypted = entry.is_metadata_encrypted();
     let fflags = entry.fflags_text().map(str::to_owned);
 
-    let acl_types = entry.acl_types();
-    let (acl, acl_default) = if (acl_types & ARCHIVE_ENTRY_ACL_TYPE_NFS4) != 0 {
-        let nfs4 = entry
-            .acl()
-            .to_text_bytes_l(
-                ARCHIVE_ENTRY_ACL_TYPE_NFS4 | ARCHIVE_ENTRY_ACL_STYLE_SEPARATOR_COMMA,
-                None,
-            )
-            .ok()
-            .flatten();
-        (nfs4, None)
-    } else {
-        let access = if (acl_types & ARCHIVE_ENTRY_ACL_TYPE_ACCESS) != 0 {
-            entry
-                .acl()
-                .to_text_bytes_l(
-                    ARCHIVE_ENTRY_ACL_TYPE_ACCESS | ARCHIVE_ENTRY_ACL_STYLE_SEPARATOR_COMMA,
-                    None,
-                )
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        let default_acl = if (acl_types & ARCHIVE_ENTRY_ACL_TYPE_DEFAULT) != 0 {
-            entry
-                .acl()
-                .to_text_bytes_l(
-                    ARCHIVE_ENTRY_ACL_TYPE_DEFAULT | ARCHIVE_ENTRY_ACL_STYLE_SEPARATOR_COMMA,
-                    None,
-                )
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        (access, default_acl)
-    };
+    let acl = entry
+        .acl()
+        .to_text_bytes_l(ARCHIVE_ENTRY_ACL_TYPE_ACCESS, None)
+        .ok()
+        .flatten();
+    let acl_default = entry
+        .acl()
+        .to_text_bytes_l(ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, None)
+        .ok()
+        .flatten();
 
     let xattrs = entry
         .xattrs()
@@ -514,16 +486,19 @@ fn hash_zeros(hasher: &mut Sha256Hasher, mut remaining: u64) {
 
 fn hash_entry_data(
     reader: &mut ArchiveReader<'_>,
+    has_sparse: bool,
     total_expanded: &mut u64,
     max_expand_bytes: u64,
 ) -> Result<(u64, String), String> {
     let mut hasher = Sha256Hasher::new();
     let mut cur_offset: i64 = 0;
     let mut entry_bytes: u64 = 0;
+    let mut consecutive_warns: u32 = 0;
 
     loop {
         match reader.read_data_block_raw() {
             Ok(DataBlock::Data { data, offset, .. }) => {
+                consecutive_warns = 0;
                 if offset < cur_offset {
                     return Err("Encountered out-of-order sparse data block".into());
                 }
@@ -556,7 +531,7 @@ fn hash_entry_data(
                 }
             }
             Ok(DataBlock::Eof { offset }) => {
-                if offset > cur_offset {
+                if has_sparse && offset > cur_offset {
                     let gap_i64 = offset
                         .checked_sub(cur_offset)
                         .ok_or_else(|| "Trailing sparse hole overflow".to_owned())?;
@@ -569,6 +544,13 @@ fn hash_entry_data(
                         .ok_or_else(|| "Entry byte count overflow".to_owned())?;
                 }
                 break;
+            }
+            Err(err) if err.status() == ArchiveStatus::Warn => {
+                consecutive_warns += 1;
+                if consecutive_warns > 64 {
+                    return Err(err.to_string());
+                }
+                continue;
             }
             Err(err) => return Err(err.to_string()),
         }
@@ -657,6 +639,7 @@ mod tests {
 
     use libarchive::{
         write_add_filter_by_name, write_set_format_by_name, ArchiveWriter, AE_IFDIR, AE_IFLNK,
+        AE_IFREG,
     };
     use libarchive_crypto::sha256;
 
@@ -1058,7 +1041,7 @@ mod tests {
             "both odc entries carrying bodies should be hashed: {json_odc}"
         );
 
-        // 3. Zero-size TAR hardlink still emits null data_bytes and sha256.
+        // 3. Zero-size TAR hardlink hashes 0 bytes (empty SHA-256) when not --skip-data.
         let tar_path = temp_file("hardlink.tar");
         {
             let mut w = ArchiveWriter::new();
@@ -1101,9 +1084,10 @@ mod tests {
             json_tar.contains(r#""hardlink":"orig.txt""#),
             "json={json_tar}"
         );
+        let empty_sha = to_hex_lower(&sha256(b""));
         assert!(
-            json_tar.contains(r#""data_bytes":null,"sha256":null"#),
-            "zero-size tar hardlink must still emit nulls: {json_tar}"
+            json_tar.contains(&format!(r#""data_bytes":0,"sha256":"{empty_sha}""#)),
+            "zero-size tar hardlink must emit data_bytes 0 and empty sha256: {json_tar}"
         );
 
         let _ = fs::remove_dir_all(newc_path.parent().unwrap());

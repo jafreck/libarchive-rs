@@ -28,6 +28,7 @@ use libarchive_core::endian::{be16dec, be32dec, be64dec};
 use libarchive_core::error::{
     ArchiveError, ArchiveResult, ArchiveStatus, ARCHIVE_ERRNO_FILE_FORMAT, ARCHIVE_ERRNO_MISC,
 };
+use libarchive_core::string::StringConv;
 use libarchive_core::time::civil_to_unix_raw;
 use libarchive_crypto::digest::{
     DigestAlgorithm, StreamingDigest, MAX_DIGEST_LEN, MD5_DIGEST_LEN, SHA1_DIGEST_LEN,
@@ -1818,6 +1819,7 @@ pub struct XarReadFormat {
     entry_e_sum: CksumVal,
     checksums: Option<ChecksumPair>,
     decoder: Option<ActiveDecoder>,
+    sconv: Option<StringConv>,
 }
 
 impl Default for XarReadFormat {
@@ -1848,6 +1850,7 @@ impl XarReadFormat {
             entry_e_sum: CksumVal::default(),
             checksums: None,
             decoder: None,
+            sconv: None,
         }
     }
 
@@ -2499,6 +2502,9 @@ impl ReadFormat for XarReadFormat {
         self.checksums = None;
 
         if !self.toc_parsed {
+            if self.sconv.is_none() {
+                self.sconv = Some(StringConv::from_charset("UTF-8", true)?);
+            }
             self.read_toc(ctx)?;
         }
 
@@ -2531,21 +2537,42 @@ impl ReadFormat for XarReadFormat {
             entry.set_mtime(file.mtime, 0);
         }
 
+        let sconv = self.sconv.as_ref();
+        let mut status = ArchiveStatus::Ok;
+
         entry.set_gid(file.gid);
-        if !file.gname.is_empty() {
-            set_entry_gname(entry, &file.gname);
+        if !file.gname.is_empty() && !entry.copy_gname_l(&file.gname, sconv)? {
+            ctx.set_error(
+                ARCHIVE_ERRNO_FILE_FORMAT,
+                "Gname cannot be converted from UTF-8 to current locale",
+            );
+            status = ArchiveStatus::Warn;
         }
 
         entry.set_uid(file.uid);
-        if !file.uname.is_empty() {
-            set_entry_uname(entry, &file.uname);
+        if !file.uname.is_empty() && !entry.copy_uname_l(&file.uname, sconv)? {
+            ctx.set_error(
+                ARCHIVE_ERRNO_FILE_FORMAT,
+                "Uname cannot be converted from UTF-8 to current locale",
+            );
+            status = ArchiveStatus::Warn;
         }
 
         entry.set_mode(file.mode);
-        set_entry_pathname(entry, &file.pathname);
+        if !entry.copy_pathname_l(&file.pathname, sconv)? {
+            ctx.set_error(
+                ARCHIVE_ERRNO_FILE_FORMAT,
+                "Pathname cannot be converted from UTF-8 to current locale",
+            );
+            status = ArchiveStatus::Warn;
+        }
 
-        if !file.symlink.is_empty() {
-            set_entry_symlink(entry, &file.symlink);
+        if !file.symlink.is_empty() && !entry.copy_symlink_l(Some(&file.symlink), sconv)? {
+            ctx.set_error(
+                ARCHIVE_ERRNO_FILE_FORMAT,
+                "Linkname cannot be converted from UTF-8 to current locale",
+            );
+            status = ArchiveStatus::Warn;
         }
 
         if (file.mode & AE_IFMT) == AE_IFDIR {
@@ -2584,7 +2611,6 @@ impl ReadFormat for XarReadFormat {
         self.entry_e_sum = file.e_sum;
 
         // Read and attach extended attributes (`<ea>`).
-        let mut status = ArchiveStatus::Ok;
         for xattr in &file.xattr_list {
             match self.read_xattr_value(ctx, xattr)? {
                 Ok(data) => {
@@ -3024,38 +3050,6 @@ impl ReadFormatFactory for XarReadFormatFactory {
 // ---------------------------------------------------------------------------
 // Parsing & formatting helpers (locale-independent, panic-free)
 // ---------------------------------------------------------------------------
-
-fn set_entry_pathname(entry: &mut ArchiveEntry, bytes: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        entry.set_pathname(s);
-    } else {
-        entry.set_pathname_bytes(bytes);
-    }
-}
-
-fn set_entry_uname(entry: &mut ArchiveEntry, bytes: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        entry.set_uname(s);
-    } else {
-        entry.set_uname_bytes(bytes);
-    }
-}
-
-fn set_entry_gname(entry: &mut ArchiveEntry, bytes: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        entry.set_gname(s);
-    } else {
-        entry.set_gname_bytes(bytes);
-    }
-}
-
-fn set_entry_symlink(entry: &mut ArchiveEntry, bytes: &[u8]) {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        entry.set_symlink(s);
-    } else {
-        entry.set_symlink_bytes(bytes);
-    }
-}
 
 fn set_entry_hardlink(entry: &mut ArchiveEntry, bytes: &[u8]) {
     if let Ok(s) = std::str::from_utf8(bytes) {
@@ -3889,10 +3883,11 @@ mod tests {
         assert_eq!(e.fflags_text_lossy().as_deref(), Some("simmutable,noatime"));
 
         // id=10 was virtual_dir (skipped); id=11 is socket with raw non-UTF-8 base64 bytes
+        // (`copy_pathname_l` from UTF-8 warns on invalid UTF-8 and clears mbs, matching C).
         let (e, status) = reader.next_header().unwrap().unwrap();
-        assert_eq!(status, ArchiveStatus::Ok);
+        assert_eq!(status, ArchiveStatus::Warn);
         assert_eq!(e.filetype(), AE_IFSOCK);
-        assert_eq!(e.pathname_bytes(), Some(&b"virtual_dir/\x80\xff"[..]));
+        assert_eq!(e.pathname_bytes(), None);
 
         assert!(reader.next_header().unwrap().is_none());
     }

@@ -743,7 +743,7 @@ mod tests {
         assert!(json.contains(r#""filters":["gzip"]"#), "json={json}");
         assert!(json.contains("user:alice:r-x"), "json={json}");
         assert!(
-            json.contains("user::rwx,group::r-x,other::r-x"),
+            json.contains(r"user::rwx\ngroup::r-x\nother::r-x"),
             "json={json}"
         );
         assert!(json.contains(r#""name":"user.note","hex":"6869""#));

@@ -1019,7 +1019,10 @@ impl TarReadFormat {
                                     value_length,
                                     "Truncated archive detected while reading GNU sparse data",
                                 )?;
-                                return self.gnu_sparse_01_parse(ctx, &data);
+                                return match self.gnu_sparse_01_parse(ctx, &data) {
+                                    Ok(ArchiveStatus::Ok) => Ok(ArchiveStatus::Ok),
+                                    Ok(_) | Err(_) => Ok(ArchiveStatus::Warn),
+                                };
                             }
                             b"major" => {
                                 let (t, st) = pax_attribute_read_number(ctx, value_length)?;

@@ -293,35 +293,59 @@ impl<'a, WOut: Write, WErr: Write, RIn: BufRead> UnzipRunner<'a, WOut, WErr, RIn
         if raw.contains(&0) {
             return Err(self.errorx("invalid destination directory"));
         }
-        let (mut cur_fd, rest) = if let Some(stripped) = raw.strip_prefix(b"/") {
-            let root = openat(
+        let is_abs = raw.starts_with(b"/");
+        let comps: Vec<&[u8]> = raw
+            .split(|&b| b == b'/')
+            .filter(|c| !c.is_empty() && *c != b".")
+            .collect();
+        if comps.len() > MAX_PATH_COMPONENTS {
+            return Err(self.errorx("destination directory path too deep"));
+        }
+
+        // Open the deepest existing directory ancestor directly instead of
+        // walking down from `/`, so sandboxed environments that forbid opening
+        // restricted ancestor directories (such as `/` or `/Users/...`) still
+        // succeed when the destination directory or its parent is accessible.
+        let mut start_idx = comps.len();
+        let mut cur_fd = loop {
+            let prefix: Vec<u8> = if start_idx == 0 {
+                if is_abs {
+                    b"/".to_vec()
+                } else {
+                    b".".to_vec()
+                }
+            } else {
+                let mut buf = Vec::new();
+                if is_abs {
+                    buf.push(b'/');
+                }
+                for (i, comp) in comps[..start_idx].iter().enumerate() {
+                    if i > 0 {
+                        buf.push(b'/');
+                    }
+                    buf.extend_from_slice(comp);
+                }
+                buf
+            };
+            match openat(
                 self.cwd,
-                "/",
+                OsStr::from_bytes(&prefix),
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
-            )
-            .map_err(|e| self.error_errno("open('/')", e))?;
-            (root, stripped)
-        } else {
-            let base = openat(
-                self.cwd,
-                ".",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| self.error_errno("open('.')", e))?;
-            (base, raw)
+            ) {
+                Ok(fd) => break fd,
+                Err(Errno::NOENT | Errno::NOTDIR) if start_idx > 0 => {
+                    start_idx -= 1;
+                }
+                Err(e) => {
+                    return Err(
+                        self.error_errno(&format!("open('{}')", d_arg.to_string_lossy()), e)
+                    );
+                }
+            }
         };
 
-        let mut depth = 0usize;
-        for comp in rest.split(|&b| b == b'/') {
-            if comp.is_empty() || comp == b"." {
-                continue;
-            }
-            depth += 1;
-            if depth > MAX_PATH_COMPONENTS {
-                return Err(self.errorx("destination directory path too deep"));
-            }
+        for &comp in &comps[start_idx..] {
             let comp_os = OsStr::from_bytes(comp);
             let next_fd = match openat(
                 &cur_fd,
