@@ -1,7 +1,7 @@
 //! Thin C-ABI adapter exposing `libarchive-rs` to the unified `libarchive-bench` harness.
 //!
 //! All `unsafe` code is strictly isolated to this external adapter crate's FFI boundary;
-//! the 22-crate `libarchive-rs` workspace remains 100% `#![forbid(unsafe_code)]`.
+//! the `libarchive-rs` workspace remains 100% `#![forbid(unsafe_code)]`.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
