@@ -576,21 +576,18 @@ impl ReaderDriver {
 struct PpmdContextByteIn<'a, 'b> {
     ctx: &'a mut ReadContext<'b>,
     in_buf: &'a mut [u8],
-    in_pos: &'a mut usize,
-    in_len: &'a mut usize,
+    pos: usize,
+    len: usize,
     pack_remaining: &'a mut u64,
     stream_offset: &'a mut u64,
     overconsumed: bool,
     io_err: Option<ArchiveError>,
 }
 
-impl ByteIn for PpmdContextByteIn<'_, '_> {
-    fn read_byte(&mut self) -> u8 {
-        if *self.in_pos < *self.in_len {
-            let b = self.in_buf[*self.in_pos];
-            *self.in_pos += 1;
-            return b;
-        }
+impl PpmdContextByteIn<'_, '_> {
+    #[cold]
+    #[inline(never)]
+    fn refill(&mut self) -> u8 {
         if self.overconsumed || self.io_err.is_some() {
             return 0;
         }
@@ -608,8 +605,8 @@ impl ByteIn for PpmdContextByteIn<'_, '_> {
             Ok(n) => {
                 *self.pack_remaining -= n as u64;
                 *self.stream_offset = self.stream_offset.saturating_add(n as u64);
-                *self.in_pos = 1;
-                *self.in_len = n;
+                self.pos = 1;
+                self.len = n;
                 self.in_buf[0]
             }
             Err(err) => {
@@ -617,6 +614,18 @@ impl ByteIn for PpmdContextByteIn<'_, '_> {
                 0
             }
         }
+    }
+}
+
+impl ByteIn for PpmdContextByteIn<'_, '_> {
+    #[inline(always)]
+    fn read_byte(&mut self) -> u8 {
+        if self.pos < self.len {
+            let b = self.in_buf[self.pos];
+            self.pos += 1;
+            return b;
+        }
+        self.refill()
     }
 }
 
@@ -736,15 +745,18 @@ impl PrimaryCodec {
                 let mut byte_in = PpmdContextByteIn {
                     ctx,
                     in_buf,
-                    in_pos,
-                    in_len,
+                    pos: *in_pos,
+                    len: *in_len,
                     pack_remaining,
                     stream_offset,
                     overconsumed: false,
                     io_err: None,
                 };
                 if !*initialized {
-                    if rc.init(&mut byte_in).is_err() {
+                    let init_res = rc.init(&mut byte_in);
+                    *in_pos = byte_in.pos;
+                    *in_len = byte_in.len;
+                    if init_res.is_err() {
                         *failed = true;
                         if let Some(err) = byte_in.io_err {
                             return Err(err);
@@ -768,42 +780,27 @@ impl PrimaryCodec {
                     *initialized = true;
                 }
 
-                let mut produced = 0usize;
-                let mut hit_eof = false;
-                while produced < out_slice.len() {
-                    match model.decode_symbol(rc, &mut byte_in) {
-                        Ok(Some(sym)) => {
-                            if let Some(err) = byte_in.io_err {
-                                *failed = true;
-                                return Err(err);
-                            }
-                            if byte_in.overconsumed {
-                                *failed = true;
-                                return Err(ArchiveError::file_format("Truncated 7z file data"));
-                            }
-                            out_slice[produced] = sym;
-                            produced += 1;
-                        }
-                        Ok(None) => {
-                            hit_eof = true;
-                            break;
-                        }
-                        Err(_) => {
-                            *failed = true;
-                            if let Some(err) = byte_in.io_err {
-                                return Err(err);
-                            }
-                            if byte_in.overconsumed {
-                                return Err(ArchiveError::file_format("Truncated 7z file data"));
-                            }
-                            return Err(ArchiveError::failed(
-                                ARCHIVE_ERRNO_FILE_FORMAT,
-                                "Failed to decode PPMd",
-                            ));
-                        }
+                let decode_res = model.decode_bytes(rc, &mut byte_in, out_slice);
+                *in_pos = byte_in.pos;
+                *in_len = byte_in.len;
+                if let Some(err) = byte_in.io_err {
+                    *failed = true;
+                    return Err(err);
+                }
+                if byte_in.overconsumed {
+                    *failed = true;
+                    return Err(ArchiveError::file_format("Truncated 7z file data"));
+                }
+                match decode_res {
+                    Ok((produced, hit_eof)) => Ok((produced, hit_eof)),
+                    Err(_) => {
+                        *failed = true;
+                        Err(ArchiveError::failed(
+                            ARCHIVE_ERRNO_FILE_FORMAT,
+                            "Failed to decode PPMd",
+                        ))
                     }
                 }
-                Ok((produced, hit_eof))
             }
             Self::Reader(driver) => driver.read_into(ctx, pack_remaining, stream_offset, out_slice),
         }
