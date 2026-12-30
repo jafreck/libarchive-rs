@@ -3521,6 +3521,25 @@ impl ReadFormatFactory for SevenZipReadFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(SevenZipReader::new())
     }
+
+    #[inline]
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<SevenZipReader>(), "7zip"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid > 48 {
+            return Ok(Some(-1));
+        }
+        match SevenZipReader::get_data_offset(ctx, false) {
+            Ok(_) => Ok(Some(48)),
+            Err(_) => Ok(Some(0)),
+        }
+    }
 }
 
 #[cfg(test)]

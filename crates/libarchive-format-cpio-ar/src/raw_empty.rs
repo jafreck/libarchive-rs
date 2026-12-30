@@ -96,6 +96,22 @@ impl ReadFormatFactory for EmptyReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(EmptyReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<EmptyReadFormat>(), "empty"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid < 1 && ctx.peek(1)?.is_empty() {
+            Ok(Some(1))
+        } else {
+            Ok(Some(-1))
+        }
+    }
 }
 
 /// Register the `empty` read format on `reader`
@@ -237,6 +253,22 @@ impl ReadFormatFactory for RawReadFormatFactory {
 
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(RawReadFormat::new())
+    }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<RawReadFormat>(), "raw"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid < 1 && !ctx.peek(1)?.is_empty() {
+            Ok(Some(1))
+        } else {
+            Ok(Some(-1))
+        }
     }
 }
 

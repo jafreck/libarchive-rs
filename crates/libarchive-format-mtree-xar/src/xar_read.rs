@@ -2998,6 +2998,39 @@ impl ReadFormatFactory for XarReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(XarReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<XarReadFormat>(), "xar"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        _best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        let h = ctx.peek(HEADER_SIZE)?;
+        if h.len() < HEADER_SIZE {
+            return Ok(Some(-1));
+        }
+        let mut bid = 0i32;
+        if be32dec(&h[0..4]) != Some(HEADER_MAGIC) {
+            return Ok(Some(0));
+        }
+        bid += 32;
+        if be16dec(&h[4..6]) != Some(HEADER_SIZE as u16) {
+            return Ok(Some(0));
+        }
+        bid += 16;
+        if be16dec(&h[6..8]) != Some(HEADER_VERSION) {
+            return Ok(Some(0));
+        }
+        bid += 16;
+        match be32dec(&h[24..28]).and_then(CksumAlg::from_header_code) {
+            Some(_) => bid += 32,
+            None => return Ok(Some(0)),
+        }
+        Ok(Some(bid))
+    }
 }
 
 // ---------------------------------------------------------------------------

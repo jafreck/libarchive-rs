@@ -6086,6 +6086,31 @@ impl ReadFormatFactory for Rar4ReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(Rar4ReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<Rar4ReadFormat>(), "rar"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid > 30 {
+            return Ok(Some(-1));
+        }
+        let h = ctx.peek(7)?;
+        if h.len() < 7 {
+            return Ok(Some(-1));
+        }
+        if &h[..7] == RAR_SIGNATURE {
+            return Ok(Some(30));
+        }
+        if (h[0] == b'M' && h[1] == b'Z') || &h[..4] == b"\x7FELF" {
+            return Ok(None);
+        }
+        Ok(Some(0))
+    }
 }
 
 /// Construct a boxed [`ReadFormatFactory`] for RAR4 archives.

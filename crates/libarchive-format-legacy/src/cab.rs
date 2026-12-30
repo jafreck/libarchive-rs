@@ -198,6 +198,36 @@ impl ReadFormatFactory for CabReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(CabReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<CabReadFormat>(), "cab"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid > 64 {
+            return Ok(Some(-1));
+        }
+        let head = ctx.peek(16)?;
+        if head.len() < 16 {
+            return Ok(Some(-1));
+        }
+        if &head[0..4] == b"MSCF" {
+            if &head[4..8] == b"\0\0\0\0" {
+                return Ok(Some(64));
+            }
+            if &head[12..16] == b"\0\0\0\0" {
+                return Ok(Some(32));
+            }
+        }
+        if head[0] == b'M' && head[1] == b'Z' {
+            return Ok(None);
+        }
+        Ok(Some(0))
+    }
 }
 
 /// Construct a boxed [`ReadFormatFactory`] for Microsoft CAB archives.

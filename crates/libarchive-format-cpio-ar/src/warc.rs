@@ -605,6 +605,19 @@ impl ReadFormatFactory for WarcReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(WarcReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<WarcReadFormat>(), "warc"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        let mut dummy = WarcReadFormat::new();
+        Ok(Some(dummy.bid(ctx, best_bid)?))
+    }
 }
 
 /// Register the `warc` read format on `reader`
