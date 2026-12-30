@@ -2,7 +2,9 @@
 name = "libarchive-crypto"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Pure-Rust cryptographic primitives, checksums, digests, HMAC, PBKDF2, AES-CTR, ZipCrypto, and CSPRNG."
 
 [dependencies]

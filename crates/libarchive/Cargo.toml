@@ -2,7 +2,12 @@
 name = "libarchive"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
 description = "Unified safe-Rust libarchive 3.8.12 streaming archive library facade."
 
 [dependencies]

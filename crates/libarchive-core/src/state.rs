@@ -138,7 +138,7 @@ impl ArchiveState {
         let mut states = self.bits();
         let mut out = String::new();
         while states != 0 {
-            let lowbit = states.isolate_lowest_one();
+            let lowbit = states & states.wrapping_neg();
             states &= !lowbit;
             if !out.is_empty() {
                 out.push('/');

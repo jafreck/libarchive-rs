@@ -2,7 +2,9 @@
 name = "libarchive-format-7zip"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "7-Zip (.7z) ReadFormat and WriteFormat implementations with Delta/BCJ filters."
 
 [dependencies]

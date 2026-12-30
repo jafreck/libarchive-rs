@@ -7,7 +7,7 @@
 //!   supporting Copy, Deflate, BZip2, LZMA1, LZMA2, PPMd7, and Zstd codecs,
 //!   encoded headers, solid folders, PE/ELF SFX archives, symlinks, Windows
 //!   attributes, CRC-32 verification, and bounded allocations.
-//! - [`write`]: 7-Zip [`libarchive_engine::WriteFormat`] implementation.
+//! - [`mod@write`]: 7-Zip [`libarchive_engine::WriteFormat`] implementation.
 
 #![forbid(unsafe_code)]
 

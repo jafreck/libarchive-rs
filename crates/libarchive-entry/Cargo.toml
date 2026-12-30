@@ -2,7 +2,9 @@
 name = "libarchive-entry"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "ArchiveEntry metadata representation, fflags, ACLs, xattrs, sparse maps, and LinkResolver."
 
 [dependencies]

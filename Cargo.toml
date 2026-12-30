@@ -26,9 +26,13 @@ members = [
 ]
 
 [workspace.package]
-version = "3.8.12"
+version = "0.1.0"
 edition = "2021"
+rust-version = "1.89"
 license = "BSD-2-Clause"
+repository = "https://github.com/jafreck/libarchive-rs"
+keywords = ["archive", "tar", "zip", "compression", "libarchive"]
+categories = ["compression", "filesystem"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -55,7 +59,6 @@ libarchive = { path = "crates/libarchive" }
 
 # Audited safe-API POSIX crates
 rustix = { version = "1.1.7", default-features = false, features = ["std"] }
-filetime = "0.2.30"
 xattr = "1.7.0"
 uzers = { version = "0.12.2", default-features = false, features = ["cache"] }
 
@@ -63,7 +66,6 @@ uzers = { version = "0.12.2", default-features = false, features = ["cache"] }
 aes = "0.9.4"
 base64 = { version = "0.23.1", default-features = false, features = ["std"] }
 blake2 = "0.11.0"
-bzip2-rs = "0.1.2"
 cipher = "0.5.3"
 crabz2 = "0.7.0"
 crc32fast = "1.5.6"

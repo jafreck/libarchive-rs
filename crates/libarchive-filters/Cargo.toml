@@ -2,14 +2,15 @@
 name = "libarchive-filters"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Streaming multi-layer ReadFilter and WriteFilter pipelines and raw codec helpers."
 
 [dependencies]
 libarchive-core = { workspace = true }
 libarchive-crypto = { workspace = true }
 base64 = { workspace = true }
-bzip2-rs = { workspace = true }
 crabz2 = { workspace = true }
 flate2 = { workspace = true }
 lz4_flex = { workspace = true }

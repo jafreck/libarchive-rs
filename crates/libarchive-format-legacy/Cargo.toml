@@ -2,7 +2,9 @@
 name = "libarchive-format-legacy"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Read-only archive format readers for CAB, LHA/LZH, RAR4, and RAR5."
 
 [dependencies]
