@@ -256,8 +256,7 @@ pub fn unix_to_local_with_tz(unix_secs: i64, tz: &LocalTimeZone) -> Option<Civil
 /// Convert Unix seconds to a local [`CivilDateTime`] using the current process
 /// timezone (`$TZ` or `/etc/localtime`).
 pub fn unix_to_local(unix_secs: i64) -> Option<CivilDateTime> {
-    let tz = LocalTimeZone::local();
-    unix_to_local_with_tz(unix_secs, &tz)
+    LocalTimeZone::with_local(|tz| unix_to_local_with_tz(unix_secs, tz))
 }
 
 /// Convert a local broken-down date/time (allowing out-of-range fields like
@@ -285,8 +284,9 @@ pub fn local_to_unix_raw(
     minute: i64,
     second: i64,
 ) -> Option<i64> {
-    let tz = LocalTimeZone::local();
-    local_to_unix_raw_with_tz(year, month, day, hour, minute, second, &tz)
+    LocalTimeZone::with_local(|tz| {
+        local_to_unix_raw_with_tz(year, month, day, hour, minute, second, tz)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -360,15 +360,13 @@ pub fn unix_to_dos_with_tz(unix_time: i64, tz: &LocalTimeZone) -> u32 {
 /// Convert an MS-DOS packed date/time to Unix seconds interpreting the DOS
 /// fields in the current local timezone (`__archive_dos_to_unix`).
 pub fn dos_to_unix(dos_time: u32) -> i64 {
-    let tz = LocalTimeZone::local();
-    dos_to_unix_with_tz(dos_time, &tz)
+    LocalTimeZone::with_local(|tz| dos_to_unix_with_tz(dos_time, tz))
 }
 
 /// Convert Unix seconds to an MS-DOS packed date/time in the current local
 /// timezone (`__archive_unix_to_dos`).
 pub fn unix_to_dos(unix_time: i64) -> u32 {
-    let tz = LocalTimeZone::local();
-    unix_to_dos_with_tz(unix_time, &tz)
+    LocalTimeZone::with_local(|tz| unix_to_dos_with_tz(unix_time, tz))
 }
 
 /// Convert an MS-DOS packed date/time to Unix seconds in UTC (timezone-independent).

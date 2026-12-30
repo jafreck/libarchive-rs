@@ -229,14 +229,15 @@ struct WinZipAesExtra {
     compression: u16,
 }
 
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, Copy)]
 struct ZipEntryMeta {
     local_header_offset: i64,
     compressed_size: i64,
     uncompressed_size: i64,
     gid: i64,
     uid: i64,
-    rsrcname: Option<Vec<u8>>,
+    cd_name_start: u32,
+    cd_name_len: u32,
     mtime: i64,
     atime: i64,
     ctime: i64,
@@ -1378,7 +1379,12 @@ struct ZipCore {
     cd_entries: Vec<ZipEntryMeta>,
     cd_index: usize,
     cd_loaded: bool,
+    cd_name_arena: Vec<u8>,
     rsrc_map: BTreeMap<Vec<u8>, ZipEntryMeta>,
+
+    // Reusable per-entry scratch buffers to avoid per-entry heap allocations
+    filename_buf: Vec<u8>,
+    extra_buf: Vec<u8>,
 
     // Encryption status
     has_encrypted_entries: EncryptionStatus,
@@ -1425,7 +1431,10 @@ impl ZipCore {
             cd_entries: Vec::new(),
             cd_index: 0,
             cd_loaded: false,
+            cd_name_arena: Vec::new(),
             rsrc_map: BTreeMap::new(),
+            filename_buf: Vec::new(),
+            extra_buf: Vec::new(),
             has_encrypted_entries: EncryptionStatus::DontKnow,
             unconsumed: 0,
             lzma_holdback: 0,
@@ -1463,7 +1472,10 @@ impl ZipCore {
     fn cleanup(&mut self) {
         self.reset_entry_decoders();
         self.cd_entries.clear();
+        self.cd_name_arena.clear();
         self.rsrc_map.clear();
+        self.filename_buf.clear();
+        self.extra_buf.clear();
         self.decrypt.buf.clear();
     }
 
@@ -1874,7 +1886,7 @@ impl ZipCore {
         entry: &mut ArchiveEntry,
         mut zip_entry: ZipEntryMeta,
     ) -> ArchiveResult<ArchiveStatus> {
-        let zip_entry_central_dir = zip_entry.clone();
+        let zip_entry_central_dir = zip_entry;
         self.reset_entry_decoders();
 
         let mut ret = ArchiveStatus::Ok;
@@ -1929,28 +1941,41 @@ impl ZipCore {
 
         ctx.consume(ZIP_LOCHDR_LEN as u64)?;
 
-        // Read filename bytes.
-        let raw_filename = if filename_length > 0 {
+        // Read filename bytes into reusable scratch buffer.
+        let mut raw_filename = std::mem::take(&mut self.filename_buf);
+        raw_filename.clear();
+        if filename_length > 0 {
             let fn_peek = ctx.peek(filename_length)?;
             if fn_peek.len() < filename_length {
+                self.filename_buf = raw_filename;
                 return Err(ArchiveError::fatal(
                     ARCHIVE_ERRNO_FILE_FORMAT,
                     "Truncated ZIP file header",
                 ));
             }
-            let owned = fn_peek[..filename_length].to_vec();
+            raw_filename.extend_from_slice(&fn_peek[..filename_length]);
             ctx.consume(filename_length as u64)?;
-            owned
-        } else {
-            Vec::new()
-        };
+        }
 
         // Decode filename using UTF-8 flag or hdrcharset option.
         let conv_ok = if (zip_entry.zip_flags & ZIP_UTF8_NAME) != 0 {
-            let sconv_utf8 = self.ensure_sconv_utf8()?.clone();
-            let ok = entry
+            if self.sconv_utf8.is_none() {
+                if let Err(err) = self.ensure_sconv_utf8() {
+                    self.filename_buf = raw_filename;
+                    return Err(err);
+                }
+            }
+            let sconv_utf8 = self.sconv_utf8.as_ref().expect("sconv_utf8 initialized");
+            let ok = match entry
                 .pathname_mstring_mut()
-                .copy_mbs_len_l_lossy(&raw_filename, Some(&sconv_utf8))?;
+                .copy_mbs_len_l_lossy(&raw_filename, Some(sconv_utf8))
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    self.filename_buf = raw_filename;
+                    return Err(err);
+                }
+            };
             if !ok {
                 ctx.set_error(
                     ARCHIVE_ERRNO_FILE_FORMAT,
@@ -1961,10 +1986,17 @@ impl ZipCore {
                 );
             }
             ok
-        } else if let Some(sconv) = self.sconv.clone() {
-            let ok = entry
+        } else if let Some(ref sconv) = self.sconv {
+            let ok = match entry
                 .pathname_mstring_mut()
-                .copy_mbs_len_l_lossy(&raw_filename, Some(&sconv))?;
+                .copy_mbs_len_l_lossy(&raw_filename, Some(sconv))
+            {
+                Ok(ok) => ok,
+                Err(err) => {
+                    self.filename_buf = raw_filename;
+                    return Err(err);
+                }
+            };
             if !ok {
                 ctx.set_error(
                     ARCHIVE_ERRNO_FILE_FORMAT,
@@ -1983,25 +2015,36 @@ impl ZipCore {
             ret = ArchiveStatus::Warn;
         }
 
-        // Read extra data.
+        // Read extra data into reusable scratch buffer.
         if extra_length > 0 {
+            let mut extra_owned = std::mem::take(&mut self.extra_buf);
+            extra_owned.clear();
             let ex_peek = ctx.peek(extra_length)?;
             if ex_peek.len() < extra_length {
+                self.filename_buf = raw_filename;
+                self.extra_buf = extra_owned;
                 return Err(ArchiveError::fatal(
                     ARCHIVE_ERRNO_FILE_FORMAT,
                     "Truncated ZIP file header",
                 ));
             }
-            let extra_owned = ex_peek[..extra_length].to_vec();
+            extra_owned.extend_from_slice(&ex_peek[..extra_length]);
             ctx.consume(extra_length as u64)?;
-            self.process_extra(
-                Some(entry),
-                Some(&raw_filename),
-                &extra_owned,
-                &mut zip_entry,
-            )
-            .map_err(|e| e.with_status(ArchiveStatus::Fatal))?;
+            let extra_res = self
+                .process_extra(
+                    Some(entry),
+                    Some(&raw_filename),
+                    &extra_owned,
+                    &mut zip_entry,
+                )
+                .map_err(|e| e.with_status(ArchiveStatus::Fatal));
+            self.extra_buf = extra_owned;
+            if let Err(err) = extra_res {
+                self.filename_buf = raw_filename;
+                return Err(err);
+            }
         }
+        self.filename_buf = raw_filename;
 
         // Work around Info-ZIP pipe bug.
         if (zip_entry.mode & AE_IFMT) == AE_IFIFO {
@@ -2741,7 +2784,6 @@ impl ZipCore {
         };
 
         out.clear();
-        out.resize(avail, 0);
 
         let raw = ctx.peek(avail)?;
         if raw.len() < avail {
@@ -2756,17 +2798,19 @@ impl ZipCore {
         }
         match self.decrypt.cipher.as_mut() {
             Some(ActiveCipher::ZipCrypto(zc)) => {
-                for (d, &s) in out.iter_mut().zip(slice.iter()) {
-                    *d = zc.decrypt_byte(s);
+                out.reserve(avail);
+                for &s in slice {
+                    out.push(zc.decrypt_byte(s));
                 }
             }
             Some(ActiveCipher::WinZipAes(aes)) => {
+                out.resize(avail, 0);
                 aes.apply_keystream_b2b(slice, out).map_err(|e| {
                     ArchiveError::fatal(ARCHIVE_ERRNO_MISC, format!("AES decryption error: {e}"))
                 })?;
             }
             None => {
-                out.copy_from_slice(slice);
+                out.extend_from_slice(slice);
             }
         }
 
@@ -3728,170 +3772,177 @@ impl ZipCore {
             })?;
 
         self.cd_entries.clear();
+        self.cd_name_arena.clear();
         self.rsrc_map.clear();
-        let mut cd_tree: BTreeMap<i64, ZipEntryMeta> = BTreeMap::new();
+        let mut entries: Vec<ZipEntryMeta> = Vec::new();
         let mut cd_count: usize = 0;
 
-        loop {
-            let sig = ctx.peek(4)?;
-            if sig.len() < 4 {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_FILE_FORMAT,
-                    "Truncated ZIP central directory",
-                ));
-            }
-            if &sig[0..4] == SIG_ZIP64_EOCD || &sig[0..4] == SIG_EOCD {
-                break;
-            }
-            if &sig[0..4] != SIG_CENTRAL_DIR {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "Invalid central directory signature",
-                ));
-            }
-
-            if cd_count >= MAX_CENTRAL_DIR_ENTRIES {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_FILE_FORMAT,
-                    "Too many entries in ZIP central directory",
-                ));
-            }
-            cd_count += 1;
-
-            let hdr = ctx.peek(ZIP_CDHDR_LEN)?;
-            if hdr.len() < ZIP_CDHDR_LEN {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_FILE_FORMAT,
-                    "Truncated ZIP central directory",
-                ));
-            }
-
-            let mut ze = ZipEntryMeta {
-                flags: LA_FROM_CENTRAL_DIRECTORY,
-                system: hdr[5],
-                zip_flags: le16dec(&hdr[8..10]).unwrap_or(0),
-                compression: le16dec(&hdr[10..12]).unwrap_or(0),
-                mtime: dos_to_unix(le32dec(&hdr[12..16]).unwrap_or(0)),
-                crc32: le32dec(&hdr[16..20]).unwrap_or(0),
-                compressed_size: i64::from(le32dec(&hdr[20..24]).unwrap_or(0)),
-                uncompressed_size: i64::from(le32dec(&hdr[24..28]).unwrap_or(0)),
-                ..ZipEntryMeta::default()
-            };
-            if (ze.zip_flags & (ZIP_ENCRYPTED | ZIP_STRONG_ENCRYPTED)) != 0 {
-                self.has_encrypted_entries = EncryptionStatus::Encrypted;
-            }
-            ze.decdat = if (ze.zip_flags & ZIP_LENGTH_AT_END) != 0 {
-                hdr[13]
-            } else {
-                hdr[19]
-            };
-
-            let filename_length = usize::from(le16dec(&hdr[28..30]).unwrap_or(0));
-            let extra_length = usize::from(le16dec(&hdr[30..32]).unwrap_or(0));
-            let comment_length = usize::from(le16dec(&hdr[32..34]).unwrap_or(0));
-            let ext_attr = le32dec(&hdr[38..42]).unwrap_or(0);
-            let raw_loc_off = le32dec(&hdr[42..46]).unwrap_or(0);
-
-            ze.mode = mode_from_external_attrs(ze.system, ext_attr);
-            // Keep sentinel 0xFFFF_FFFF untouched until ZIP64 extra field resolves it.
-            let loc_was_zip64 = raw_loc_off == 0xffff_ffff;
-            ze.local_header_offset = if loc_was_zip64 {
-                0xffff_ffff
-            } else {
-                i64::from(raw_loc_off)
-                    .checked_add(correction)
-                    .ok_or_else(|| {
-                        ArchiveError::fatal(
-                            ARCHIVE_ERRNO_FILE_FORMAT,
-                            "ZIP local header offset overflow",
-                        )
-                    })?
-            };
-
-            ctx.consume(ZIP_CDHDR_LEN as u64)?;
-
-            let var_len = filename_length.checked_add(extra_length).ok_or_else(|| {
-                ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "ZIP header overflow")
-            })?;
-            let var_buf = if var_len > 0 {
-                let p = ctx.peek(var_len)?;
-                if p.len() < var_len {
+        libarchive_core::parse_date::LocalTimeZone::with_local(|tz| -> ArchiveResult<()> {
+            loop {
+                let sig = ctx.peek(4)?;
+                if sig.len() < 4 {
                     return Err(ArchiveError::fatal(
                         ARCHIVE_ERRNO_FILE_FORMAT,
-                        "Truncated ZIP file header",
+                        "Truncated ZIP central directory",
                     ));
                 }
-                p[..var_len].to_vec()
-            } else {
-                Vec::new()
-            };
-
-            let name = &var_buf[..filename_length];
-            let extra = &var_buf[filename_length..];
-            self.process_extra(None, Some(name), extra, &mut ze)
-                .map_err(|e| e.with_status(ArchiveStatus::Fatal))?;
-
-            if loc_was_zip64 {
-                ze.local_header_offset = ze
-                    .local_header_offset
-                    .checked_add(correction)
-                    .ok_or_else(|| {
-                        ArchiveError::fatal(
-                            ARCHIVE_ERRNO_FILE_FORMAT,
-                            "ZIP64 local header offset overflow",
-                        )
-                    })?;
-            }
-            if ze.local_header_offset < 0 {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_FILE_FORMAT,
-                    "Negative ZIP local header offset",
-                ));
-            }
-
-            if !self.process_mac_extensions {
-                cd_tree.entry(ze.local_header_offset).or_insert(ze);
-            } else if name.starts_with(b"__MACOSX/") {
-                let base = rsrc_basename(name);
-                if name.last() != Some(&b'/') && !base.starts_with(b"._") {
-                    cd_tree.entry(ze.local_header_offset).or_insert(ze);
-                    self.expose_parent_dirs(name, &mut cd_tree);
-                } else {
-                    self.rsrc_map.entry(name.to_vec()).or_insert(ze);
+                if &sig[0..4] == SIG_ZIP64_EOCD || &sig[0..4] == SIG_EOCD {
+                    break;
                 }
-            } else {
-                let trimmed = if name.last() == Some(&b'/') {
-                    &name[..name.len() - 1]
-                } else {
-                    name
-                };
-                let base_off = rsrc_basename_offset(trimmed);
-                let mut rsrc_key = Vec::with_capacity(9 + trimmed.len() + 2);
-                rsrc_key.extend_from_slice(b"__MACOSX/");
-                rsrc_key.extend_from_slice(&trimmed[..base_off]);
-                rsrc_key.extend_from_slice(b"._");
-                rsrc_key.extend_from_slice(&trimmed[base_off..]);
-                ze.rsrcname = Some(rsrc_key);
-                cd_tree.entry(ze.local_header_offset).or_insert(ze);
-            }
+                if &sig[0..4] != SIG_CENTRAL_DIR {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_MISC,
+                        "Invalid central directory signature",
+                    ));
+                }
 
-            let skip_total = (var_len as u64)
-                .checked_add(comment_length as u64)
-                .ok_or_else(|| {
+                if cd_count >= MAX_CENTRAL_DIR_ENTRIES {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_FILE_FORMAT,
+                        "Too many entries in ZIP central directory",
+                    ));
+                }
+                cd_count += 1;
+
+                let hdr = ctx.peek(ZIP_CDHDR_LEN)?;
+                if hdr.len() < ZIP_CDHDR_LEN {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_FILE_FORMAT,
+                        "Truncated ZIP central directory",
+                    ));
+                }
+
+                let mut ze = ZipEntryMeta {
+                    flags: LA_FROM_CENTRAL_DIRECTORY,
+                    system: hdr[5],
+                    zip_flags: le16dec(&hdr[8..10]).unwrap_or(0),
+                    compression: le16dec(&hdr[10..12]).unwrap_or(0),
+                    mtime: libarchive_core::time::dos_to_unix_with_tz(
+                        le32dec(&hdr[12..16]).unwrap_or(0),
+                        tz,
+                    ),
+                    crc32: le32dec(&hdr[16..20]).unwrap_or(0),
+                    compressed_size: i64::from(le32dec(&hdr[20..24]).unwrap_or(0)),
+                    uncompressed_size: i64::from(le32dec(&hdr[24..28]).unwrap_or(0)),
+                    ..ZipEntryMeta::default()
+                };
+                if (ze.zip_flags & (ZIP_ENCRYPTED | ZIP_STRONG_ENCRYPTED)) != 0 {
+                    self.has_encrypted_entries = EncryptionStatus::Encrypted;
+                }
+                ze.decdat = if (ze.zip_flags & ZIP_LENGTH_AT_END) != 0 {
+                    hdr[13]
+                } else {
+                    hdr[19]
+                };
+
+                let filename_length = usize::from(le16dec(&hdr[28..30]).unwrap_or(0));
+                let extra_length = usize::from(le16dec(&hdr[30..32]).unwrap_or(0));
+                let comment_length = usize::from(le16dec(&hdr[32..34]).unwrap_or(0));
+                let ext_attr = le32dec(&hdr[38..42]).unwrap_or(0);
+                let raw_loc_off = le32dec(&hdr[42..46]).unwrap_or(0);
+
+                ze.mode = mode_from_external_attrs(ze.system, ext_attr);
+                // Keep sentinel 0xFFFF_FFFF untouched until ZIP64 extra field resolves it.
+                let loc_was_zip64 = raw_loc_off == 0xffff_ffff;
+                ze.local_header_offset = if loc_was_zip64 {
+                    0xffff_ffff
+                } else {
+                    i64::from(raw_loc_off)
+                        .checked_add(correction)
+                        .ok_or_else(|| {
+                            ArchiveError::fatal(
+                                ARCHIVE_ERRNO_FILE_FORMAT,
+                                "ZIP local header offset overflow",
+                            )
+                        })?
+                };
+
+                ctx.consume(ZIP_CDHDR_LEN as u64)?;
+
+                let var_len = filename_length.checked_add(extra_length).ok_or_else(|| {
                     ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "ZIP header overflow")
                 })?;
-            ctx.consume(skip_total)?;
+                let (name, extra) = if var_len > 0 {
+                    let p = ctx.peek(var_len)?;
+                    if p.len() < var_len {
+                        return Err(ArchiveError::fatal(
+                            ARCHIVE_ERRNO_FILE_FORMAT,
+                            "Truncated ZIP file header",
+                        ));
+                    }
+                    (&p[..filename_length], &p[filename_length..var_len])
+                } else {
+                    (&[][..], &[][..])
+                };
+
+                self.process_extra(None, Some(name), extra, &mut ze)
+                    .map_err(|e| e.with_status(ArchiveStatus::Fatal))?;
+
+                if loc_was_zip64 {
+                    ze.local_header_offset = ze
+                        .local_header_offset
+                        .checked_add(correction)
+                        .ok_or_else(|| {
+                            ArchiveError::fatal(
+                                ARCHIVE_ERRNO_FILE_FORMAT,
+                                "ZIP64 local header offset overflow",
+                            )
+                        })?;
+                }
+                if ze.local_header_offset < 0 {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_FILE_FORMAT,
+                        "Negative ZIP local header offset",
+                    ));
+                }
+
+                if !self.process_mac_extensions {
+                    entries.push(ze);
+                } else if name.starts_with(b"__MACOSX/") {
+                    let base = rsrc_basename(name);
+                    if name.last() != Some(&b'/') && !base.starts_with(b"._") {
+                        entries.push(ze);
+                        self.expose_parent_dirs(name, &mut entries);
+                    } else {
+                        self.rsrc_map.entry(name.to_vec()).or_insert(ze);
+                    }
+                } else {
+                    if let (Ok(start), Ok(len)) = (
+                        u32::try_from(self.cd_name_arena.len()),
+                        u32::try_from(name.len()),
+                    ) {
+                        self.cd_name_arena.extend_from_slice(name);
+                        ze.cd_name_start = start;
+                        ze.cd_name_len = len;
+                    }
+                    entries.push(ze);
+                }
+
+                let skip_total = (var_len as u64)
+                    .checked_add(comment_length as u64)
+                    .ok_or_else(|| {
+                        ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "ZIP header overflow")
+                    })?;
+                ctx.consume(skip_total)?;
+            }
+            Ok(())
+        })?;
+
+        if self.rsrc_map.is_empty() {
+            self.cd_name_arena.clear();
         }
 
-        // BTreeMap yields entries deduplicated (first per offset) in ascending
-        // local_header_offset order, matching libarchive's RB tree semantics.
-        self.cd_entries = cd_tree.into_values().collect();
+        // Stable sort + dedup yields entries deduplicated (first per offset) in
+        // ascending local_header_offset order, matching libarchive's RB tree semantics.
+        entries.sort_by_key(|ze| ze.local_header_offset);
+        entries.dedup_by_key(|ze| ze.local_header_offset);
+        self.cd_entries = entries;
         self.cd_index = 0;
         self.cd_loaded = true;
         Ok(())
     }
 
-    fn expose_parent_dirs(&mut self, name: &[u8], cd_tree: &mut BTreeMap<i64, ZipEntryMeta>) {
+    fn expose_parent_dirs(&mut self, name: &[u8], entries: &mut Vec<ZipEntryMeta>) {
         let mut cur = name;
         while let Some(pos) = cur.iter().rposition(|&b| b == b'/') {
             cur = &cur[..pos];
@@ -3904,7 +3955,7 @@ impl ZipCore {
                 .remove(cur)
                 .or_else(|| self.rsrc_map.remove(&key_with_slash))
             {
-                cd_tree.entry(dir.local_header_offset).or_insert(dir);
+                entries.push(dir);
             } else {
                 break;
             }
@@ -4357,13 +4408,28 @@ impl ReadFormat for ZipSeekableReadFormat {
             return Ok(ArchiveStatus::Eof);
         }
 
-        let ze = self.core.cd_entries[self.core.cd_index].clone();
+        let ze = self.core.cd_entries[self.core.cd_index];
         self.core.cd_index += 1;
 
-        let rsrc = ze
-            .rsrcname
-            .as_ref()
-            .and_then(|k| self.core.rsrc_map.get(k).cloned());
+        let rsrc = if !self.core.rsrc_map.is_empty() && ze.cd_name_len > 0 {
+            let start = ze.cd_name_start as usize;
+            let end = start + (ze.cd_name_len as usize);
+            let name = &self.core.cd_name_arena[start..end];
+            let trimmed = if name.last() == Some(&b'/') {
+                &name[..name.len() - 1]
+            } else {
+                name
+            };
+            let base_off = rsrc_basename_offset(trimmed);
+            let mut rsrc_key = Vec::with_capacity(9 + trimmed.len() + 2);
+            rsrc_key.extend_from_slice(b"__MACOSX/");
+            rsrc_key.extend_from_slice(&trimmed[..base_off]);
+            rsrc_key.extend_from_slice(b"._");
+            rsrc_key.extend_from_slice(&trimmed[base_off..]);
+            self.core.rsrc_map.get(&rsrc_key).copied()
+        } else {
+            None
+        };
 
         self.core.reset_entry_decoders();
         ctx.reset_passphrase();

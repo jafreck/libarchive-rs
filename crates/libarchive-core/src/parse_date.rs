@@ -16,7 +16,9 @@
 //! All arithmetic is checked and input/token lengths are strictly bounded so
 //! malformed or adversarial inputs return [`ArchiveError`] without panicking.
 
+use std::cell::RefCell;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::Path;
@@ -56,8 +58,7 @@ const DAY: i64 = 24 * HOUR;
 /// `libarchive/archive_parse_date.c`, returning structured errors instead of
 /// `(time_t)-1`.
 pub fn archive_parse_date(now: i64, input: &str) -> ArchiveResult<i64> {
-    let tz = LocalTimeZone::local();
-    parse_date_with_tz(now, input, &tz)
+    LocalTimeZone::with_local(|tz| parse_date_with_tz(now, input, tz))
 }
 
 /// Idiomatic alias for [`archive_parse_date`].
@@ -1881,6 +1882,11 @@ pub struct LocalTimeZone {
     posix_footer: Option<PosixTz>,
 }
 
+thread_local! {
+    static LOCAL_TZ_CACHE: RefCell<Option<(Option<OsString>, LocalTimeZone)>> =
+        const { RefCell::new(None) };
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TzType {
     /// Seconds east of UTC (positive east, negative west).
@@ -1970,29 +1976,64 @@ impl LocalTimeZone {
     /// Load the system's current local timezone from the `TZ` environment
     /// variable or `/etc/localtime`, falling back to UTC on any failure.
     pub fn local() -> Self {
-        match env::var("TZ") {
-            Ok(tz_env) => {
-                if tz_env.is_empty() {
+        Self::with_local(Clone::clone)
+    }
+
+    /// Execute `f` with a shared reference to the cached local timezone for the
+    /// current `TZ` environment variable, avoiding repeated `/etc/localtime`
+    /// filesystem reads and TZif parsing across consecutive calls.
+    pub fn with_local<R>(f: impl FnOnce(&Self) -> R) -> R {
+        let tz_env = env::var_os("TZ");
+        LOCAL_TZ_CACHE.with(|cache| {
+            let needs_load = match cache.try_borrow() {
+                Ok(guard) => match guard.as_ref() {
+                    Some((cached_env, _)) => *cached_env != tz_env,
+                    None => true,
+                },
+                Err(_) => return f(&Self::load_local_uncached(tz_env.as_ref())),
+            };
+            if needs_load {
+                let loaded = Self::load_local_uncached(tz_env.as_ref());
+                if let Ok(mut guard) = cache.try_borrow_mut() {
+                    *guard = Some((tz_env, loaded));
+                } else {
+                    return f(&loaded);
+                }
+            }
+            match cache.try_borrow() {
+                Ok(guard) => {
+                    let (_, tz) = guard.as_ref().expect("LOCAL_TZ_CACHE populated");
+                    f(tz)
+                }
+                Err(_) => f(&Self::load_local_uncached(None)),
+            }
+        })
+    }
+
+    fn load_local_uncached(tz_env: Option<&OsString>) -> Self {
+        match tz_env.and_then(|s| s.to_str()) {
+            Some(tz_str) => {
+                if tz_str.is_empty() {
                     return Self::utc();
                 }
-                if let Some(rest) = tz_env.strip_prefix(':') {
+                if let Some(rest) = tz_str.strip_prefix(':') {
                     if rest.is_empty() {
                         return Self::utc();
                     }
                     return load_zoneinfo_path(rest).unwrap_or_else(Self::utc);
                 }
-                if tz_env.eq_ignore_ascii_case("UTC") || tz_env.eq_ignore_ascii_case("GMT") {
+                if tz_str.eq_ignore_ascii_case("UTC") || tz_str.eq_ignore_ascii_case("GMT") {
                     return Self::utc();
                 }
-                if let Some(tz) = load_zoneinfo_name(&tz_env) {
+                if let Some(tz) = load_zoneinfo_name(tz_str) {
                     return tz;
                 }
-                if let Some(tz) = Self::from_posix_tz(&tz_env) {
+                if let Some(tz) = Self::from_posix_tz(tz_str) {
                     return tz;
                 }
                 Self::utc()
             }
-            Err(_) => load_tzif_file(Path::new("/etc/localtime")).unwrap_or_else(Self::utc),
+            None => load_tzif_file(Path::new("/etc/localtime")).unwrap_or_else(Self::utc),
         }
     }
 
