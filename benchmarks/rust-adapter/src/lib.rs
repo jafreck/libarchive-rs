@@ -55,13 +55,6 @@ pub struct SparseRange {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct XattrSpec {
-    pub name: ByteSlice,
-    pub value: ByteSlice,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy)]
 pub struct EntrySpec {
     pub path: ByteSlice,
     pub link: ByteSlice,
@@ -76,8 +69,6 @@ pub struct EntrySpec {
     pub logical_size: u64,
     pub sparse: *const SparseRange,
     pub sparse_count: usize,
-    pub xattrs: *const XattrSpec,
-    pub xattr_count: usize,
     pub payload: ByteSlice,
 }
 
@@ -218,11 +209,6 @@ fn populate_entry(e: &mut ArchiveEntry, s: &EntrySpec, allow_hardlink: bool) {
     if s.sparse_count > 0 && !s.sparse.is_null() {
         for r in unsafe { slice::from_raw_parts(s.sparse, s.sparse_count) } {
             let _ = e.sparse_add_entry(r.offset, r.length);
-        }
-    }
-    if s.xattr_count > 0 && !s.xattrs.is_null() {
-        for x in unsafe { slice::from_raw_parts(s.xattrs, s.xattr_count) } {
-            e.xattr_add_entry(unsafe { x.name.as_slice() }, unsafe { x.value.as_slice() });
         }
     }
 }

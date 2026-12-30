@@ -356,47 +356,17 @@ def build_unified_harness(
     return cmd
 
 
-def ensure_bundles(fixtures_dir: Path) -> str:
-    gen_script = BENCH_DIR / "gen_fixtures.py"
-    manifest_path = fixtures_dir / "bundle_manifest.json"
-    gen_sha = sha256_file(gen_script)
-    need_regen = True
-
-    if manifest_path.exists() and (fixtures_dir / "disk_tree").exists():
-        try:
-            m = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if m.get("generator_sha256") == gen_sha:
-                all_ok = True
-                for fname, info in m.get("files", {}).items():
-                    fp = fixtures_dir / fname
-                    if not fp.exists() or sha256_file(fp) != info.get("sha256"):
-                        all_ok = False
-                        break
-                if all_ok:
-                    need_regen = False
-        except Exception:
-            need_regen = True
-
-    if need_regen:
-        print(f"[fixtures] Generating deterministic entry bundles in {fixtures_dir}...")
-        run_cmd([sys.executable, str(gen_script), "--out", str(fixtures_dir)])
-        return "regenerated"
-    print(f"[fixtures] Verified entry bundle SHA-256 manifest ({manifest_path}).")
-    return "verified"
-
-
 def ensure_canonical_archives(bench_bin: Path, fixtures_dir: Path, baseline_sha: str) -> str:
-    bundle_manifest = json.loads((fixtures_dir / "bundle_manifest.json").read_text(encoding="utf-8"))
-    bundle_manifest_sha = sha256_file(fixtures_dir / "bundle_manifest.json")
+    harness_sha = sha256_file(HARNESS_DIR / "main.cpp")
     manifest_path = fixtures_dir / "manifest.json"
     adir = fixtures_dir / "archives"
 
     need_regen = True
-    if manifest_path.exists() and adir.exists():
+    if manifest_path.exists() and adir.exists() and (fixtures_dir / "disk_tree").exists():
         try:
             m = json.loads(manifest_path.read_text(encoding="utf-8"))
             if (
-                m.get("bundle_manifest_sha256") == bundle_manifest_sha
+                m.get("harness_sha256") == harness_sha
                 and m.get("baseline_sha") == baseline_sha
                 and m.get("archives")
             ):
@@ -412,7 +382,9 @@ def ensure_canonical_archives(bench_bin: Path, fixtures_dir: Path, baseline_sha:
             need_regen = True
 
     if need_regen:
-        print(f"[fixtures] Generating canonical C libarchive read fixtures in {adir}...")
+        print(f"[fixtures] Generating canonical C libarchive read fixtures & disk_tree in {fixtures_dir}...")
+        if adir.exists():
+            shutil.rmtree(adir)
         run_cmd([str(bench_bin), "--engine", "c", "--generate-archives", "--fixtures", str(fixtures_dir)])
         arch_meta: Dict[str, Dict[str, Any]] = {}
         for fp in sorted(adir.iterdir()):
@@ -422,17 +394,14 @@ def ensure_canonical_archives(bench_bin: Path, fixtures_dir: Path, baseline_sha:
                     "sha256": sha256_file(fp),
                 }
         full_manifest = {
-            "schema_version": bundle_manifest.get("schema_version", 1),
-            "generator_sha256": bundle_manifest.get("generator_sha256"),
-            "bundle_manifest_sha256": bundle_manifest_sha,
+            "harness_sha256": harness_sha,
             "baseline_sha": baseline_sha,
-            "bundles": bundle_manifest.get("files", {}),
             "archives": arch_meta,
         }
         manifest_path.write_text(json.dumps(full_manifest, indent=2) + "\n", encoding="utf-8")
         return "regenerated"
 
-    print(f"[fixtures] Verified full archive SHA-256 manifest ({manifest_path}).")
+    print(f"[fixtures] Verified archive SHA-256 manifest ({manifest_path}).")
     return "verified"
 
 
@@ -461,7 +430,6 @@ def collect_env_info(
     bench_bin: Path,
     harness_cmd: List[str],
     rust_cmd_str: str,
-    bundle_status: str,
     archive_status: str,
     rounds: int,
     versions: Tuple[str, str, str, str],
@@ -509,7 +477,6 @@ def collect_env_info(
         "rust_build_cmd": rust_cmd_str,
         "harness_build_cmd": " ".join(harness_cmd),
         "bench_bin": str(bench_bin),
-        "bundle_status": bundle_status,
         "archive_status": archive_status,
     }
 
@@ -931,7 +898,6 @@ def main() -> None:
     bench_bin = HARNESS_DIR / build_subdir / "libarchive-bench"
 
     cxx = pick_cxx()
-    bundle_status = ensure_bundles(fixtures_dir)
 
     harness_cmd: List[str] = []
     rust_cmd_str = ""
@@ -967,7 +933,6 @@ def main() -> None:
         bench_bin,
         harness_cmd,
         rust_cmd_str,
-        bundle_status,
         archive_status,
         rounds,
         versions,

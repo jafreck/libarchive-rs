@@ -66,10 +66,6 @@ void populate_entry(struct archive_entry* e, const EntrySpec& s, bool allow_hard
     for (size_t i = 0; i < s.sparse_count; ++i) {
         archive_entry_sparse_add_entry(e, s.sparse[i].offset, s.sparse[i].length);
     }
-    for (size_t i = 0; i < s.xattr_count; ++i) {
-        std::string k(reinterpret_cast<const char*>(s.xattrs[i].name.data), s.xattrs[i].name.len);
-        archive_entry_xattr_add_entry(e, k.c_str(), s.xattrs[i].value.data, s.xattrs[i].value.len);
-    }
 }
 
 struct CState {

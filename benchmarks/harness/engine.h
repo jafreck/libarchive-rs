@@ -23,11 +23,6 @@ typedef struct {
 } SparseRange;
 
 typedef struct {
-    ByteSlice name;
-    ByteSlice value;
-} XattrSpec;
-
-typedef struct {
     ByteSlice path;
     ByteSlice link;
     uint32_t filetype;
@@ -41,8 +36,6 @@ typedef struct {
     uint64_t logical_size;
     const SparseRange* sparse;
     size_t sparse_count;
-    const XattrSpec* xattrs;
-    size_t xattr_count;
     ByteSlice payload;
 } EntrySpec;
 
