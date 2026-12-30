@@ -8,6 +8,7 @@
 //! `archive_read_support_filter_by_code.c`, `archive_write.c`,
 //! `archive_write_add_filter.c`, and `archive_write_add_filter_by_name.c`.
 
+use std::borrow::Cow;
 use std::io::{self, Read, Seek, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -118,11 +119,58 @@ impl RatioGuard {
     }
 }
 
+/// Static table of built-in read filter bidders in `ALL_READ_FILTER_CODES` order.
+static ALL_BUILTIN_READ_BIDDERS: &[&(dyn ReadFilterBidder + Sync)] = &[
+    &bzip2::Bzip2ReadBidder,
+    &compress::CompressReadBidder,
+    &gzip::GzipReadBidder,
+    &xz::LzipReadBidder::new(),
+    &xz::LzmaReadBidder::new(),
+    &xz::XzReadBidder::new(),
+    &uu::UuReadBidder,
+    &rpm::RpmReadBidder,
+    &unsupported::LrzipBidder,
+    &lzop::LzopReadBidder,
+    &unsupported::GrzipBidder,
+    &lz4::Lz4ReadBidder,
+    &zstd::ZstdReadBidder,
+];
+
+fn builtin_read_bidder_ref(
+    code: FilterCode,
+) -> Option<(&'static (dyn ReadFilterBidder + Sync), ArchiveStatus)> {
+    match code {
+        FilterCode::Gzip => Some((&gzip::GzipReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Bzip2 => Some((&bzip2::Bzip2ReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Compress => Some((&compress::CompressReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Lzma => {
+            static BIDDER: xz::LzmaReadBidder = xz::LzmaReadBidder::new();
+            Some((&BIDDER, ArchiveStatus::Ok))
+        }
+        FilterCode::Xz => {
+            static BIDDER: xz::XzReadBidder = xz::XzReadBidder::new();
+            Some((&BIDDER, ArchiveStatus::Ok))
+        }
+        FilterCode::Uu | FilterCode::B64 => Some((&uu::UuReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Rpm => Some((&rpm::RpmReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Lzip => {
+            static BIDDER: xz::LzipReadBidder = xz::LzipReadBidder::new();
+            Some((&BIDDER, ArchiveStatus::Ok))
+        }
+        FilterCode::Lrzip => Some((&unsupported::LrzipBidder, ArchiveStatus::Warn)),
+        FilterCode::Lzop => Some((&lzop::LzopReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Grzip => Some((&unsupported::GrzipBidder, ArchiveStatus::Warn)),
+        FilterCode::Lz4 => Some((&lz4::Lz4ReadBidder, ArchiveStatus::Ok)),
+        FilterCode::Zstd => Some((&zstd::ZstdReadBidder, ArchiveStatus::Ok)),
+        FilterCode::None | FilterCode::Program => None,
+    }
+}
+
 /// Live metadata for a single layer in a read [`FilterChain`].
 #[derive(Debug, Clone)]
 pub struct FilterLayerInfo {
     code: FilterCode,
-    name: String,
+    name: Cow<'static, str>,
     position: Arc<AtomicU64>,
     bytes_produced: Arc<AtomicU64>,
 }
@@ -137,7 +185,7 @@ impl FilterLayerInfo {
     /// Human-readable filter name.
     #[inline]
     pub fn name(&self) -> &str {
-        &self.name
+        self.name.as_ref()
     }
 
     /// Logical bytes consumed from this filter layer (`archive_filter_bytes`).
@@ -675,10 +723,26 @@ impl Read for FilterNode<'_> {
     }
 }
 
+enum RegisteredBidder {
+    Static(&'static (dyn ReadFilterBidder + Sync)),
+    Owned(Box<dyn ReadFilterBidder>),
+}
+
+impl RegisteredBidder {
+    #[inline]
+    fn as_bidder(&self) -> &dyn ReadFilterBidder {
+        match self {
+            Self::Static(b) => *b,
+            Self::Owned(b) => b.as_ref(),
+        }
+    }
+}
+
 /// Builder configuring read-filter bidders or explicit filter chains before
 /// opening an input stream.
 pub struct FilterChainBuilder {
-    bidders: Vec<Box<dyn ReadFilterBidder>>,
+    builtin_all: bool,
+    bidders: Vec<RegisteredBidder>,
     appended: Vec<Box<dyn ReadFilterBidder>>,
     bypass_bidding: bool,
     limits: FilterLimits,
@@ -694,6 +758,7 @@ impl FilterChainBuilder {
     /// Create an empty read filter chain builder with default [`FilterLimits`].
     pub fn new() -> Self {
         Self {
+            builtin_all: false,
             bidders: Vec::new(),
             appended: Vec::new(),
             bypass_bidding: false,
@@ -716,7 +781,7 @@ impl FilterChainBuilder {
 
     /// Register a custom [`ReadFilterBidder`] for automatic bidding.
     pub fn support_filter(&mut self, bidder: Box<dyn ReadFilterBidder>) {
-        self.bidders.push(bidder);
+        self.bidders.push(RegisteredBidder::Owned(bidder));
     }
 
     /// No-op matching `archive_read_support_filter_none`.
@@ -730,64 +795,19 @@ impl FilterChainBuilder {
     /// `Ok(ArchiveStatus::Warn)` for `Lrzip` and `Grzip` (external-program-only
     /// filters), matching upstream libarchive's warning contract.
     pub fn support_filter_by_code(&mut self, code: FilterCode) -> ArchiveResult<ArchiveStatus> {
-        match code {
-            FilterCode::None => Ok(ArchiveStatus::Ok),
-            FilterCode::Gzip => {
-                self.bidders.push(gzip::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Bzip2 => {
-                self.bidders.push(bzip2::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Compress => {
-                self.bidders.push(compress::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Lzma => {
-                self.bidders.push(xz::lzma_read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Xz => {
-                self.bidders.push(xz::xz_read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Uu | FilterCode::B64 => {
-                self.bidders.push(uu::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Rpm => {
-                self.bidders.push(rpm::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Lzip => {
-                self.bidders.push(xz::lzip_read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Lrzip => {
-                self.bidders.push(unsupported::lrzip_read_bidder());
-                Ok(ArchiveStatus::Warn)
-            }
-            FilterCode::Lzop => {
-                self.bidders.push(lzop::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Grzip => {
-                self.bidders.push(unsupported::grzip_read_bidder());
-                Ok(ArchiveStatus::Warn)
-            }
-            FilterCode::Lz4 => {
-                self.bidders.push(lz4::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Zstd => {
-                self.bidders.push(zstd::read_bidder());
-                Ok(ArchiveStatus::Ok)
-            }
-            FilterCode::Program => Err(ArchiveError::programmer(
-                "Cannot enable program filter by code; use support_filter_program()",
-            )),
+        if code == FilterCode::None {
+            return Ok(ArchiveStatus::Ok);
         }
+        if code == FilterCode::Program {
+            return Err(ArchiveError::programmer(
+                "Cannot enable program filter by code; use support_filter_program()",
+            ));
+        }
+        if let Some((bidder, status)) = builtin_read_bidder_ref(code) {
+            self.bidders.push(RegisteredBidder::Static(bidder));
+            return Ok(status);
+        }
+        Ok(ArchiveStatus::Ok)
     }
 
     /// Enable all built-in read filter bidders (matching
@@ -796,8 +816,13 @@ impl FilterChainBuilder {
     /// Always returns `Ok(ArchiveStatus::Ok)`, even though `lrzip` and `grzip`
     /// individually warn.
     pub fn support_filter_all(&mut self) -> ArchiveResult<ArchiveStatus> {
-        for &code in ALL_READ_FILTER_CODES {
-            let _ = self.support_filter_by_code(code)?;
+        if self.bidders.is_empty() {
+            self.builtin_all = true;
+        } else {
+            self.bidders.reserve(ALL_BUILTIN_READ_BIDDERS.len());
+            for &bidder in ALL_BUILTIN_READ_BIDDERS {
+                self.bidders.push(RegisteredBidder::Static(bidder));
+            }
         }
         Ok(ArchiveStatus::Ok)
     }
@@ -892,7 +917,10 @@ impl FilterChainBuilder {
         &mut self,
         command: impl Into<String>,
     ) -> ArchiveResult<ArchiveStatus> {
-        self.bidders.push(unsupported::program_read_bidder(command));
+        self.bidders
+            .push(RegisteredBidder::Owned(unsupported::program_read_bidder(
+                command,
+            )));
         Ok(ArchiveStatus::Ok)
     }
 
@@ -903,10 +931,9 @@ impl FilterChainBuilder {
         command: impl Into<String>,
         signature: &[u8],
     ) -> ArchiveResult<ArchiveStatus> {
-        self.bidders
-            .push(unsupported::program_read_bidder_with_signature(
-                command, signature,
-            )?);
+        self.bidders.push(RegisteredBidder::Owned(
+            unsupported::program_read_bidder_with_signature(command, signature)?,
+        ));
         Ok(ArchiveStatus::Ok)
     }
 
@@ -991,7 +1018,7 @@ impl FilterChainBuilder {
         );
         let mut layers = vec![FilterLayerInfo {
             code: FilterCode::None,
-            name: "none".to_owned(),
+            name: Cow::Borrowed("none"),
             position: raw_pos,
             bytes_produced: Arc::clone(&raw_produced),
         }];
@@ -1027,7 +1054,7 @@ impl FilterChainBuilder {
                 );
                 layers.push(FilterLayerInfo {
                     code: filter.code(),
-                    name: filter.name().to_owned(),
+                    name: Cow::Owned(filter.name().to_owned()),
                     position: Arc::clone(&layer_pos),
                     bytes_produced: Arc::clone(&layer_prod),
                 });
@@ -1041,11 +1068,16 @@ impl FilterChainBuilder {
         }
 
         // Auto-bidding loop (mirrors choose_filters() in archive_read.c).
+        let builtin_slice: &[&(dyn ReadFilterBidder + Sync)] = if self.builtin_all {
+            ALL_BUILTIN_READ_BIDDERS
+        } else {
+            &[]
+        };
         for _layer_idx in 0..self.limits.max_filter_layers {
             let mut best_bid: i32 = 0;
-            let mut best_idx: Option<usize> = None;
+            let mut best_bidder: Option<&dyn ReadFilterBidder> = None;
 
-            for (idx, bidder) in self.bidders.iter().enumerate() {
+            for &bidder in builtin_slice {
                 let bid = match bidder.bid(&mut head) {
                     Ok(bid) => bid,
                     Err(err) => {
@@ -1055,11 +1087,25 @@ impl FilterChainBuilder {
                 };
                 if bid > best_bid {
                     best_bid = bid;
-                    best_idx = Some(idx);
+                    best_bidder = Some(bidder);
+                }
+            }
+            for reg in &self.bidders {
+                let bidder = reg.as_bidder();
+                let bid = match bidder.bid(&mut head) {
+                    Ok(bid) => bid,
+                    Err(err) => {
+                        let _ = head.close();
+                        return Err(err);
+                    }
+                };
+                if bid > best_bid {
+                    best_bid = bid;
+                    best_bidder = Some(bidder);
                 }
             }
 
-            let Some(winner_idx) = best_idx else {
+            let Some(winner) = best_bidder else {
                 // Verify the resulting stream is readable by peeking 1 byte.
                 if let Err(err) = head.peek(1) {
                     let _ = head.close();
@@ -1072,7 +1118,6 @@ impl FilterChainBuilder {
                 });
             };
 
-            let winner = &self.bidders[winner_idx];
             let filter = winner.init(Box::new(head))?;
             let layer_pos = Arc::new(AtomicU64::new(0));
             let layer_prod = Arc::new(AtomicU64::new(0));
@@ -1083,7 +1128,7 @@ impl FilterChainBuilder {
             );
             layers.push(FilterLayerInfo {
                 code: filter.code(),
-                name: filter.name().to_owned(),
+                name: Cow::Owned(filter.name().to_owned()),
                 position: Arc::clone(&layer_pos),
                 bytes_produced: Arc::clone(&layer_prod),
             });
@@ -1210,7 +1255,7 @@ impl<'a> FilterChain<'a> {
             .iter()
             .rev()
             .filter(|l| l.code != FilterCode::None)
-            .map(|l| l.name.as_str())
+            .map(|l| l.name.as_ref())
             .collect()
     }
 

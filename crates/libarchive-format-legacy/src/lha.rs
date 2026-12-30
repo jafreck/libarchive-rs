@@ -1406,6 +1406,31 @@ impl ReadFormatFactory for LhaReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(LhaReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<LhaReadFormat>(), "lha"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid > 30 {
+            return Ok(Some(-1));
+        }
+        let head = ctx.peek(H_SIZE)?;
+        if head.len() < H_SIZE {
+            return Ok(Some(-1));
+        }
+        if lha_check_header_format(head) == 0 {
+            return Ok(Some(30));
+        }
+        if head[0] == b'M' && head[1] == b'Z' {
+            return Ok(None);
+        }
+        Ok(Some(0))
+    }
 }
 
 /// Construct a boxed [`ReadFormatFactory`] for LHA/LZH archives.

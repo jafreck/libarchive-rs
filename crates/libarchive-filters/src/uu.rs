@@ -269,29 +269,35 @@ fn find_line_ahead(
         let search = &buf[scan_offset..avail];
         let mut found: Option<(usize, usize)> = None;
 
-        if let Some(rel) = search.iter().position(|&c| c == b'\n') {
-            let abs = scan_offset + rel;
-            if abs > start && buf[abs - 1] == b'\r' {
-                found = Some((abs - 1, 2));
-            } else {
-                found = Some((abs, 1));
+        for (rel, &c) in search.iter().enumerate() {
+            if c == b'\n' {
+                let abs = scan_offset + rel;
+                if abs > start && buf[abs - 1] == b'\r' {
+                    found = Some((abs - 1, 2));
+                } else {
+                    found = Some((abs, 1));
+                }
+                break;
             }
-        } else if let Some(rel) = search.iter().position(|&c| c == b'\r') {
-            let abs = scan_offset + rel;
-            if abs == avail - 1 && step > 1 && !eof_reached && avail < MAX_LINE_LENGTH {
-                // Ambiguous trailing `\r`: pull 1 more byte to distinguish `\r` vs `\r\n`.
-                step = 1;
-            } else {
-                found = Some((abs, 1));
+            if c == b'\r' {
+                let abs = scan_offset + rel;
+                if abs + 1 < avail && buf[abs + 1] == b'\n' {
+                    found = Some((abs, 2));
+                } else if abs == avail - 1 && step > 1 && !eof_reached && avail < MAX_LINE_LENGTH {
+                    // Ambiguous trailing `\r`: pull 1 more byte to distinguish `\r` vs `\r\n`.
+                    step = 1;
+                } else {
+                    found = Some((abs, 1));
+                }
+                break;
+            }
+            // Only printable ASCII + DEL (`0x20..=0x7F`) are valid line bytes.
+            if !(0x20..=0x7F).contains(&c) {
+                return Ok(LineSpan::None);
             }
         }
 
         if let Some((line_end, nl)) = found {
-            let line = &buf[start..line_end];
-            // Only printable ASCII + DEL (`0x20..=0x7F`) are valid line bytes.
-            if line.iter().any(|&c| !(0x20..=0x7F).contains(&c)) {
-                return Ok(LineSpan::None);
-            }
             let len = line_end - start;
             return Ok(LineSpan::Found {
                 len,
@@ -301,11 +307,6 @@ fn find_line_ahead(
 
         if avail >= MAX_LINE_LENGTH {
             return Ok(LineSpan::TooLong);
-        }
-        // If no newline was found and any scanned byte is outside printable ASCII + DEL
-        // (and not a deferred trailing `\r`), no valid ASCII line can exist here.
-        if step != 1 && search.iter().any(|&c| !(0x20..=0x7F).contains(&c)) {
-            return Ok(LineSpan::None);
         }
         if already_parsed || eof_reached {
             return Ok(LineSpan::None);

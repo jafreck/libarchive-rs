@@ -22,7 +22,27 @@ use libarchive_format_legacy::{
 };
 use libarchive_format_mtree_xar::{MtreeReadFormatFactory, XarReadFormatFactory};
 use libarchive_format_tar::TarReadFormatFactory;
-use libarchive_format_zip::ZipStreamableReadFormatFactory;
+use libarchive_format_zip::{ZipSeekableReadFormatFactory, ZipStreamableReadFormatFactory};
+
+/// All standard built-in read format factories in upstream `support_format_all`
+/// bidding order (cheap small-lookahead bidders first, large/seekable last).
+static ALL_READ_FORMAT_FACTORIES: &[&'static dyn libarchive_engine::ReadFormatFactory] = &[
+    &ArReadFormatFactory,
+    &CpioReadFormatFactory,
+    &EmptyReadFormatFactory,
+    &LhaReadFormatFactory,
+    &MtreeReadFormatFactory,
+    &TarReadFormatFactory,
+    &XarReadFormatFactory,
+    &WarcReadFormatFactory,
+    &SevenZipReadFactory,
+    &CabReadFormatFactory,
+    &Rar4ReadFormatFactory,
+    &Rar5ReadFormatFactory,
+    &Iso9660ReadFormatFactory,
+    &ZipStreamableReadFormatFactory,
+    &ZipSeekableReadFormatFactory,
+];
 
 fn ensure_reader_new(reader: &mut ArchiveReader<'_>, function: &str) -> ArchiveResult<()> {
     if reader.state() == ArchiveState::NEW {
@@ -157,25 +177,7 @@ pub fn support_format_zip_seekable(reader: &mut ArchiveReader<'_>) -> ArchiveRes
 ///   `Ok(ArchiveStatus::Ok)`.
 pub fn support_format_all(reader: &mut ArchiveReader<'_>) -> ArchiveResult<ArchiveStatus> {
     ensure_reader_new(reader, "archive_read_support_format_all")?;
-
-    // Cheap, small-lookahead bidders first.
-    let _ = support_format_ar(reader);
-    let _ = support_format_cpio(reader);
-    let _ = support_format_empty(reader);
-    let _ = support_format_lha(reader);
-    let _ = support_format_mtree(reader);
-    let _ = support_format_tar(reader);
-    let _ = support_format_xar(reader);
-    let _ = support_format_warc(reader);
-
-    // Expensive / large-lookahead / seekable bidders last.
-    let _ = support_format_7zip(reader);
-    let _ = support_format_cab(reader);
-    let _ = support_format_rar(reader);
-    let _ = support_format_rar5(reader);
-    let _ = support_format_iso9660(reader);
-    let _ = support_format_zip(reader);
-
+    reader.register_static_format_preset(ALL_READ_FORMAT_FACTORIES)?;
     reader.clear_error();
     Ok(ArchiveStatus::Ok)
 }

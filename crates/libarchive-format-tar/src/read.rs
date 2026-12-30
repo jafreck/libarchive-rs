@@ -2271,6 +2271,24 @@ impl ReadFormatFactory for TarReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(TarReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<TarReadFormat>(), "tar"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        _best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        let avail = ctx.peek(BLOCK_SIZE)?;
+        if avail.len() < BLOCK_SIZE {
+            return Ok(Some(-1));
+        }
+        let mut block = [0u8; BLOCK_SIZE];
+        block.copy_from_slice(&avail[..BLOCK_SIZE]);
+        Ok(Some(bid_block(&block)))
+    }
 }
 
 /// Register streaming TAR read support on `reader` (`archive_read_support_format_tar`).

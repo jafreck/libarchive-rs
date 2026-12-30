@@ -417,6 +417,24 @@ impl ReadFormatFactory for ArReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(ArReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<ArReadFormat>(), "ar"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        _best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        let Some(slice) = ctx.peek_exact(AR_GLOBAL_HEADER.len())? else {
+            return Ok(Some(-1));
+        };
+        if &slice[..AR_GLOBAL_HEADER.len()] == AR_GLOBAL_HEADER {
+            return Ok(Some(64));
+        }
+        Ok(Some(-1))
+    }
 }
 
 /// Register the streaming AR reader on an [`ArchiveReader`]

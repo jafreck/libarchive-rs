@@ -710,6 +710,77 @@ pub trait ReadFormatFactory: Send + Sync {
 
     /// Construct a fresh [`ReadFormat`] instance.
     fn create(&self) -> Box<dyn ReadFormat>;
+
+    /// Unique handler identity `(TypeId, registration_id)` matching the
+    /// [`ReadFormat`] returned by [`Self::create`]. Used to deduplicate lazy
+    /// registrations without allocating a format instance.
+    fn handler_key(&self) -> Option<(TypeId, &'static str)> {
+        None
+    }
+
+    /// Optional stateless bidding probe executed before allocating via
+    /// [`Self::create`].
+    ///
+    /// Returning `Ok(Some(score))` avoids instantiating the format unless it
+    /// wins bidding. Returning `Ok(None)` falls back to `self.create()` +
+    /// `ReadFormat::bid()`.
+    fn stateless_bid(
+        &self,
+        _ctx: &mut ReadContext<'_>,
+        _best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        Ok(None)
+    }
+}
+
+pub(crate) enum FormatSlot {
+    Lazy(&'static dyn ReadFormatFactory),
+    Instantiated(Box<dyn ReadFormat>),
+}
+
+impl FormatSlot {
+    #[inline]
+    fn name(&self) -> &str {
+        match self {
+            Self::Lazy(factory) => factory.name(),
+            Self::Instantiated(fmt) => fmt.name(),
+        }
+    }
+
+    #[inline]
+    fn handler_key(&self) -> Option<(TypeId, &str)> {
+        match self {
+            Self::Lazy(factory) => factory.handler_key(),
+            Self::Instantiated(fmt) => Some((fmt.handler_type_id(), fmt.registration_id())),
+        }
+    }
+
+    #[inline]
+    fn materialize(&mut self) -> &mut dyn ReadFormat {
+        if let Self::Lazy(factory) = *self {
+            *self = Self::Instantiated(factory.create());
+        }
+        match self {
+            Self::Instantiated(fmt) => fmt.as_mut(),
+            Self::Lazy(_) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    fn as_instantiated(&self) -> Option<&dyn ReadFormat> {
+        match self {
+            Self::Instantiated(fmt) => Some(fmt.as_ref()),
+            Self::Lazy(_) => None,
+        }
+    }
+
+    #[inline]
+    fn as_instantiated_mut(&mut self) -> Option<&mut dyn ReadFormat> {
+        match self {
+            Self::Instantiated(fmt) => Some(fmt.as_mut()),
+            Self::Lazy(_) => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -734,7 +805,8 @@ pub struct ArchiveReader<'a> {
     pub(crate) entry: ArchiveEntry,
     pub(crate) filter_builder: Option<FilterChainBuilder>,
     pub(crate) filter_chain: Option<FilterChain<'a>>,
-    pub(crate) formats: Vec<Box<dyn ReadFormat>>,
+    pub(crate) preset_factories: Option<&'static [&'static dyn ReadFormatFactory]>,
+    pub(crate) formats: Vec<FormatSlot>,
     pub(crate) forced_format: Option<Box<dyn ReadFormat>>,
     pub(crate) active_format: Option<ActiveFormat>,
     pub(crate) header_position: i64,
@@ -779,6 +851,7 @@ impl<'a> ArchiveReader<'a> {
             entry: ArchiveEntry::new(),
             filter_builder: Some(FilterChainBuilder::new().with_limits(limits)),
             filter_chain: None,
+            preset_factories: None,
             formats: Vec::new(),
             forced_format: None,
             active_format: None,
@@ -912,7 +985,19 @@ impl<'a> ArchiveReader<'a> {
     fn active_format_ref(&self) -> Option<&dyn ReadFormat> {
         match self.active_format? {
             ActiveFormat::Forced => self.forced_format.as_deref(),
-            ActiveFormat::Registered(idx) => self.formats.get(idx).map(Box::as_ref),
+            ActiveFormat::Registered(idx) => {
+                self.formats.get(idx).and_then(FormatSlot::as_instantiated)
+            }
+        }
+    }
+
+    /// Materialize any deferred static preset factories into `self.formats`.
+    fn materialize_preset_slots(&mut self) {
+        if let Some(preset) = self.preset_factories.take() {
+            self.formats.reserve(preset.len());
+            for &factory in preset {
+                self.formats.push(FormatSlot::Lazy(factory));
+            }
         }
     }
 
@@ -1157,15 +1242,70 @@ impl<'a> ArchiveReader<'a> {
             ArchiveState::NEW,
             "__archive_read_register_format",
         )?;
+        self.materialize_preset_slots();
         let key = (format.handler_type_id(), format.registration_id());
-        if self
-            .formats
-            .iter()
-            .any(|existing| (existing.handler_type_id(), existing.registration_id()) == key)
-        {
+        if self.formats.iter_mut().any(|existing| {
+            if let Some(existing_key) = existing.handler_key() {
+                existing_key == key
+            } else {
+                let fmt = existing.materialize();
+                (fmt.handler_type_id(), fmt.registration_id()) == key
+            }
+        }) {
             return Ok(ArchiveStatus::Warn);
         }
-        self.formats.push(format);
+        self.formats.push(FormatSlot::Instantiated(format));
+        Ok(ArchiveStatus::Ok)
+    }
+
+    /// Lazily register a `'static` [`ReadFormatFactory`] without allocating
+    /// its [`ReadFormat`] instance until needed for bidding, options, or reading.
+    pub fn register_static_format_factory(
+        &mut self,
+        factory: &'static dyn ReadFormatFactory,
+    ) -> ArchiveResult<ArchiveStatus> {
+        self.base.check_magic(
+            ArchiveMagic::Read,
+            ArchiveState::NEW,
+            "__archive_read_register_format",
+        )?;
+        if let Some(key) = factory.handler_key() {
+            self.materialize_preset_slots();
+            if self.formats.iter_mut().any(|existing| {
+                if let Some(existing_key) = existing.handler_key() {
+                    existing_key == key
+                } else {
+                    let fmt = existing.materialize();
+                    (fmt.handler_type_id(), fmt.registration_id()) == key
+                }
+            }) {
+                return Ok(ArchiveStatus::Warn);
+            }
+            self.formats.push(FormatSlot::Lazy(factory));
+            return Ok(ArchiveStatus::Ok);
+        }
+        self.register_format(factory.create())
+    }
+
+    /// Lazily register a deduplicated static slice of [`ReadFormatFactory`]
+    /// entries with zero heap allocation on a fresh reader (used by
+    /// `support_format_all`).
+    pub fn register_static_format_preset(
+        &mut self,
+        factories: &'static [&'static dyn ReadFormatFactory],
+    ) -> ArchiveResult<ArchiveStatus> {
+        self.base.check_magic(
+            ArchiveMagic::Read,
+            ArchiveState::NEW,
+            "__archive_read_register_format",
+        )?;
+        if self.formats.is_empty() && self.preset_factories.is_none() {
+            self.preset_factories = Some(factories);
+            return Ok(ArchiveStatus::Ok);
+        }
+        for &factory in factories {
+            let _ = self.register_static_format_factory(factory)?;
+        }
         Ok(ArchiveStatus::Ok)
     }
 
@@ -1251,7 +1391,9 @@ impl<'a> ArchiveReader<'a> {
         let mut any_failed = false;
         let mut matched_modules = 0usize;
 
-        for fmt in self.forced_format.iter_mut().chain(self.formats.iter_mut()) {
+        self.materialize_preset_slots();
+
+        for fmt in self.forced_format.iter_mut() {
             if !fmt.supports_options() || fmt.name().is_empty() {
                 continue;
             }
@@ -1259,6 +1401,39 @@ impl<'a> ArchiveReader<'a> {
                 if fmt.name() != m {
                     continue;
                 }
+                matched_modules += 1;
+            }
+
+            match fmt.set_option(opt_name, value) {
+                Ok(OptionOutcome::Fatal) => return OptionOutcome::Fatal,
+                Ok(OptionOutcome::Ok) => {
+                    rv = OptionOutcome::Ok;
+                }
+                Ok(OptionOutcome::Failed) => {
+                    any_failed = true;
+                }
+                Ok(OptionOutcome::UnknownOption) | Ok(OptionOutcome::UnknownModule) => {}
+                Err(err) => {
+                    self.base.record_error(&err);
+                    if err.is_fatal() {
+                        return OptionOutcome::Fatal;
+                    }
+                    any_failed = true;
+                }
+            }
+        }
+
+        for slot in &mut self.formats {
+            if let Some(m) = module {
+                if slot.name() != m {
+                    continue;
+                }
+            }
+            let fmt = slot.materialize();
+            if !fmt.supports_options() || fmt.name().is_empty() {
+                continue;
+            }
+            if module.is_some() {
                 matched_modules += 1;
             }
 
@@ -1499,6 +1674,85 @@ impl<'a> ArchiveReader<'a> {
             return Ok(());
         }
 
+        if let Some(preset) = self.preset_factories.take() {
+            if self.formats.is_empty() {
+                if preset.is_empty() {
+                    return Err(ArchiveError::file_format("No formats registered"));
+                }
+                let mut best_bid = -1i32;
+                let mut best_factory: Option<&'static dyn ReadFormatFactory> = None;
+                let mut best_instance: Option<Box<dyn ReadFormat>> = None;
+
+                for &factory in preset {
+                    let stateless_res = {
+                        let mut ctx =
+                            ReadContext::new(&mut self.base, chain, &mut self.passphrases, 0, None);
+                        factory.stateless_bid(&mut ctx, best_bid)
+                    };
+                    let (bid, maybe_inst) = match stateless_res {
+                        Ok(Some(score)) => {
+                            if chain.position() != 0 {
+                                if let Err(err) = chain.seek(0, SeekWhence::Start) {
+                                    return Err(err.with_status(ArchiveStatus::Fatal));
+                                }
+                            }
+                            (score, None)
+                        }
+                        Ok(None) => {
+                            let mut inst = factory.create();
+                            let score = Self::bid_single_format(
+                                &mut self.base,
+                                chain,
+                                &mut self.passphrases,
+                                inst.as_mut(),
+                                best_bid,
+                            )?;
+                            (score, Some(inst))
+                        }
+                        Err(err) => {
+                            if err.is_fatal() {
+                                return Err(err);
+                            }
+                            if chain.position() != 0 {
+                                if let Err(seek_err) = chain.seek(0, SeekWhence::Start) {
+                                    return Err(seek_err.with_status(ArchiveStatus::Fatal));
+                                }
+                            }
+                            (-1, None)
+                        }
+                    };
+                    if bid > best_bid || (best_factory.is_none() && best_instance.is_none()) {
+                        best_bid = bid;
+                        if let Some(inst) = maybe_inst {
+                            best_instance = Some(inst);
+                            best_factory = None;
+                        } else {
+                            best_factory = Some(factory);
+                            best_instance = None;
+                        }
+                    }
+                }
+
+                if best_bid < 1 {
+                    return Err(ArchiveError::file_format("Unrecognized archive format"));
+                }
+                let winner = match (best_instance, best_factory) {
+                    (Some(inst), _) => inst,
+                    (None, Some(factory)) => factory.create(),
+                    (None, None) => {
+                        return Err(ArchiveError::file_format("No formats registered"));
+                    }
+                };
+                self.formats.push(FormatSlot::Instantiated(winner));
+                self.active_format = Some(ActiveFormat::Registered(0));
+                return Ok(());
+            }
+            self.formats.reserve(preset.len());
+            for &factory in preset {
+                self.formats.push(FormatSlot::Lazy(factory));
+            }
+        }
+
         if self.formats.is_empty() {
             return Err(ArchiveError::file_format("No formats registered"));
         }
@@ -1506,14 +1760,55 @@ impl<'a> ArchiveReader<'a> {
         let mut best_bid = -1i32;
         let mut best_slot: Option<usize> = None;
 
-        for (idx, fmt) in self.formats.iter_mut().enumerate() {
-            let bid = Self::bid_single_format(
-                &mut self.base,
-                chain,
-                &mut self.passphrases,
-                fmt.as_mut(),
-                best_bid,
-            )?;
+        for (idx, slot) in self.formats.iter_mut().enumerate() {
+            let bid = match slot {
+                FormatSlot::Lazy(factory) => {
+                    let factory = *factory;
+                    let stateless_res = {
+                        let mut ctx =
+                            ReadContext::new(&mut self.base, chain, &mut self.passphrases, 0, None);
+                        factory.stateless_bid(&mut ctx, best_bid)
+                    };
+                    match stateless_res {
+                        Ok(Some(score)) => {
+                            if chain.position() != 0 {
+                                if let Err(err) = chain.seek(0, SeekWhence::Start) {
+                                    return Err(err.with_status(ArchiveStatus::Fatal));
+                                }
+                            }
+                            score
+                        }
+                        Ok(None) => {
+                            let fmt = slot.materialize();
+                            Self::bid_single_format(
+                                &mut self.base,
+                                chain,
+                                &mut self.passphrases,
+                                fmt,
+                                best_bid,
+                            )?
+                        }
+                        Err(err) => {
+                            if err.is_fatal() {
+                                return Err(err);
+                            }
+                            if chain.position() != 0 {
+                                if let Err(seek_err) = chain.seek(0, SeekWhence::Start) {
+                                    return Err(seek_err.with_status(ArchiveStatus::Fatal));
+                                }
+                            }
+                            -1
+                        }
+                    }
+                }
+                FormatSlot::Instantiated(fmt) => Self::bid_single_format(
+                    &mut self.base,
+                    chain,
+                    &mut self.passphrases,
+                    fmt.as_mut(),
+                    best_bid,
+                )?,
+            };
             if bid > best_bid || best_slot.is_none() {
                 best_bid = bid;
                 best_slot = Some(idx);
@@ -1527,6 +1822,7 @@ impl<'a> ArchiveReader<'a> {
             return Err(ArchiveError::file_format("Unrecognized archive format"));
         }
 
+        self.formats[winner].materialize();
         self.active_format = Some(ActiveFormat::Registered(winner));
         Ok(())
     }
@@ -1621,15 +1917,22 @@ impl<'a> ArchiveReader<'a> {
                         return Err(err);
                     }
                 },
-                ActiveFormat::Registered(idx) => match self.formats.get_mut(idx) {
-                    Some(f) => f.as_mut(),
-                    None => {
-                        let err = ArchiveError::programmer("Registered format index out of bounds");
-                        self.base.record_error(&err);
-                        self.base.set_state(ArchiveState::FATAL);
-                        return Err(err);
+                ActiveFormat::Registered(idx) => {
+                    match self
+                        .formats
+                        .get_mut(idx)
+                        .and_then(FormatSlot::as_instantiated_mut)
+                    {
+                        Some(f) => f,
+                        None => {
+                            let err =
+                                ArchiveError::programmer("Registered format index out of bounds");
+                            self.base.record_error(&err);
+                            self.base.set_state(ArchiveState::FATAL);
+                            return Err(err);
+                        }
                     }
-                },
+                }
             };
             let mut ctx = ReadContext::new(
                 &mut self.base,
@@ -1851,15 +2154,21 @@ impl<'a> ArchiveReader<'a> {
                         return Err(err);
                     }
                 },
-                ActiveFormat::Registered(idx) => match self.formats.get_mut(idx) {
-                    Some(f) => f.as_mut(),
-                    None => {
-                        let err = ArchiveError::programmer("Registered format missing");
-                        self.base.record_error(&err);
-                        self.base.set_state(ArchiveState::FATAL);
-                        return Err(err);
+                ActiveFormat::Registered(idx) => {
+                    match self
+                        .formats
+                        .get_mut(idx)
+                        .and_then(FormatSlot::as_instantiated_mut)
+                    {
+                        Some(f) => f,
+                        None => {
+                            let err = ArchiveError::programmer("Registered format missing");
+                            self.base.record_error(&err);
+                            self.base.set_state(ArchiveState::FATAL);
+                            return Err(err);
+                        }
                     }
-                },
+                }
             };
             let mut ctx = ReadContext::new(
                 &mut self.base,
@@ -2142,15 +2451,21 @@ impl<'a> ArchiveReader<'a> {
                         return Err(err);
                     }
                 },
-                ActiveFormat::Registered(idx) => match self.formats.get_mut(idx) {
-                    Some(f) => f.as_mut(),
-                    None => {
-                        let err = ArchiveError::programmer("Registered format missing");
-                        self.base.record_error(&err);
-                        self.base.set_state(ArchiveState::FATAL);
-                        return Err(err);
+                ActiveFormat::Registered(idx) => {
+                    match self
+                        .formats
+                        .get_mut(idx)
+                        .and_then(FormatSlot::as_instantiated_mut)
+                    {
+                        Some(f) => f,
+                        None => {
+                            let err = ArchiveError::programmer("Registered format missing");
+                            self.base.record_error(&err);
+                            self.base.set_state(ArchiveState::FATAL);
+                            return Err(err);
+                        }
                     }
-                },
+                }
             };
             let mut ctx = ReadContext::new(
                 &mut self.base,
@@ -2246,15 +2561,21 @@ impl<'a> ArchiveReader<'a> {
                         return Err(err);
                     }
                 },
-                ActiveFormat::Registered(idx) => match self.formats.get_mut(idx) {
-                    Some(f) => f.as_mut(),
-                    None => {
-                        let err = ArchiveError::programmer("Registered format missing");
-                        self.base.record_error(&err);
-                        self.base.set_state(ArchiveState::FATAL);
-                        return Err(err);
+                ActiveFormat::Registered(idx) => {
+                    match self
+                        .formats
+                        .get_mut(idx)
+                        .and_then(FormatSlot::as_instantiated_mut)
+                    {
+                        Some(f) => f,
+                        None => {
+                            let err = ArchiveError::programmer("Registered format missing");
+                            self.base.record_error(&err);
+                            self.base.set_state(ArchiveState::FATAL);
+                            return Err(err);
+                        }
                     }
-                },
+                }
             };
             let mut ctx = ReadContext::new(
                 &mut self.base,
@@ -2303,7 +2624,11 @@ impl<'a> ArchiveReader<'a> {
         }
         self.format_cleaned = true;
         let mut first_err: Option<ArchiveError> = None;
-        for fmt in self.forced_format.iter_mut().chain(self.formats.iter_mut()) {
+        for fmt in self.forced_format.iter_mut().map(Box::as_mut).chain(
+            self.formats
+                .iter_mut()
+                .filter_map(FormatSlot::as_instantiated_mut),
+        ) {
             if let Err(err) = fmt.cleanup() {
                 if first_err
                     .as_ref()

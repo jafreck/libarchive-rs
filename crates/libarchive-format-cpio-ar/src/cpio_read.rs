@@ -847,6 +847,25 @@ impl ReadFormatFactory for CpioReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(CpioReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<CpioReadFormat>(), "cpio"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        let mut dummy = CpioReadFormat::new();
+        let score = dummy.bid(ctx, best_bid)?;
+        if score > 0 {
+            // `CpioReadFormat::bid` records the matched CPIO dialect on `self`.
+            Ok(None)
+        } else {
+            Ok(Some(score))
+        }
+    }
 }
 
 /// Register the streaming CPIO reader on an [`ArchiveReader`]

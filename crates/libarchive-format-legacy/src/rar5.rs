@@ -3423,6 +3423,29 @@ impl ReadFormatFactory for Rar5ReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(Rar5ReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<Rar5ReadFormat>(), "rar5"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid >= RAR5_SIGNATURE_BID {
+            return Ok(Some(-1));
+        }
+        let bid = Rar5ReadFormat::bid_standard(ctx)?;
+        if bid > -1 {
+            return Ok(Some(bid));
+        }
+        let sfx_bid = Rar5ReadFormat::bid_sfx(ctx)?;
+        if sfx_bid > -1 {
+            return Ok(Some(sfx_bid));
+        }
+        Ok(Some(-1))
+    }
 }
 
 /// Construct a boxed [`ReadFormatFactory`] for RAR5 archives.

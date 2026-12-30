@@ -4235,6 +4235,31 @@ impl ReadFormatFactory for ZipStreamableReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(ZipStreamableReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((
+            std::any::TypeId::of::<ZipStreamableReadFormat>(),
+            "zip-streamable",
+        ))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        _best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        let h = ctx.peek(4)?;
+        if h.len() < 4 {
+            return Ok(Some(-1));
+        }
+        if h[0] == b'P' && h[1] == b'K' {
+            match (h[2], h[3]) {
+                (1, 2) | (3, 4) | (5, 6) | (6, 6) | (7, 8) | (b'0', b'0') => return Ok(Some(29)),
+                _ => {}
+            }
+        }
+        Ok(Some(0))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4293,43 +4318,53 @@ impl ReadFormat for ZipSeekableReadFormat {
             return Ok(0);
         };
         let tail_usize = tail as usize;
-        let h_peek = ctx.peek(tail_usize)?;
-        if h_peek.len() < tail_usize {
-            return Ok(0);
-        }
-        let window = h_peek[..tail_usize].to_vec();
 
         // Reverse scan for EOCD (`PK\x05\x06`), inclusive of index 0 for minimal 22-byte ZIPs.
         let mut i = tail_usize - ZIP_EOCD_LEN;
         loop {
-            if &window[i..i + 4] == SIG_EOCD {
-                let eocd_off = current_offset + (i as u64);
-                let mut score = self.core.parse_eocd(&window[i..], eocd_off);
-                if i >= ZIP64_LOCATOR_LEN
-                    && &window[i - ZIP64_LOCATOR_LEN..i - ZIP64_LOCATOR_LEN + 4]
-                        == SIG_ZIP64_LOCATOR
-                {
-                    let loc_off = eocd_off - (ZIP64_LOCATOR_LEN as u64);
-                    let score64 = self.core.parse_zip64_eocd(
-                        ctx,
-                        &window[i - ZIP64_LOCATOR_LEN..i],
-                        loc_off,
-                    )?;
-                    if score64 > score {
-                        score = score64;
+            let h_peek = ctx.peek(tail_usize)?;
+            if h_peek.len() < tail_usize {
+                return Ok(0);
+            }
+            let window = &h_peek[..tail_usize];
+            let (loc_off, loc_buf, mut score) = loop {
+                if &window[i..i + 4] == SIG_EOCD {
+                    let eocd_off = current_offset + (i as u64);
+                    let score = self.core.parse_eocd(&window[i..], eocd_off);
+                    if i >= ZIP64_LOCATOR_LEN
+                        && &window[i - ZIP64_LOCATOR_LEN..i - ZIP64_LOCATOR_LEN + 4]
+                            == SIG_ZIP64_LOCATOR
+                    {
+                        let mut loc_buf = [0u8; ZIP64_LOCATOR_LEN];
+                        loc_buf.copy_from_slice(&window[i - ZIP64_LOCATOR_LEN..i]);
+                        let loc_off = eocd_off - (ZIP64_LOCATOR_LEN as u64);
+                        break (loc_off, loc_buf, score);
+                    }
+                    if score > 0 {
+                        return Ok(score);
                     }
                 }
-                if score > 0 {
-                    return Ok(score);
+                if i == 0 {
+                    return Ok(0);
                 }
+                i -= 1;
+            };
+
+            let score64 = self.core.parse_zip64_eocd(ctx, &loc_buf, loc_off)?;
+            if score64 > score {
+                score = score64;
+            }
+            if score > 0 {
+                return Ok(score);
             }
             if i == 0 {
-                break;
+                return Ok(0);
             }
             i -= 1;
+            if ctx.seek(-(tail as i64), SeekWhence::End).is_err() {
+                return Ok(0);
+            }
         }
-
-        Ok(0)
     }
 
     fn set_option(&mut self, key: &str, value: Option<&str>) -> ArchiveResult<OptionOutcome> {
@@ -4434,6 +4469,27 @@ impl ReadFormatFactory for ZipSeekableReadFormatFactory {
 
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(ZipSeekableReadFormat::new())
+    }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((
+            std::any::TypeId::of::<ZipSeekableReadFormat>(),
+            "zip-seekable",
+        ))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid > 32 {
+            return Ok(Some(-1));
+        }
+        if !ctx.can_seek() {
+            return Ok(Some(0));
+        }
+        Ok(None)
     }
 }
 

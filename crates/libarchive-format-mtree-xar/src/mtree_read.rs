@@ -853,6 +853,26 @@ impl ReadFormatFactory for MtreeReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(MtreeReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<MtreeReadFormat>(), "mtree"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        _best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        const SIGNATURE: &[u8] = b"#mtree";
+        let header = ctx.peek(SIGNATURE.len())?;
+        if header.len() < SIGNATURE.len() {
+            return Ok(Some(-1));
+        }
+        if header.starts_with(SIGNATURE) {
+            return Ok(Some((8 * SIGNATURE.len()) as i32));
+        }
+        Ok(Some(detect_form(ctx, None)?))
+    }
 }
 
 // ---------------------------------------------------------------------------

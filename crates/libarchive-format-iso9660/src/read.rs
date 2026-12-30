@@ -2499,6 +2499,30 @@ impl ReadFormatFactory for Iso9660ReadFormatFactory {
     fn create(&self) -> Box<dyn ReadFormat> {
         Box::new(Iso9660ReadFormat::new())
     }
+
+    fn handler_key(&self) -> Option<(std::any::TypeId, &'static str)> {
+        Some((std::any::TypeId::of::<Iso9660ReadFormat>(), "iso9660"))
+    }
+
+    fn stateless_bid(
+        &self,
+        ctx: &mut ReadContext<'_>,
+        best_bid: i32,
+    ) -> ArchiveResult<Option<i32>> {
+        if best_bid > 48 {
+            return Ok(Some(-1));
+        }
+        let min_needed = RESERVED_AREA + 2 * LOGICAL_BLOCK_SIZE;
+        let buf = ctx.peek(min_needed)?;
+        if buf.len() < min_needed {
+            return Ok(Some(-1));
+        }
+        let h = &buf[RESERVED_AREA..RESERVED_AREA + LOGICAL_BLOCK_SIZE];
+        if (h[0] >= 4 && h[0] <= 254) || &h[PVD_ID_OFFSET..PVD_ID_OFFSET + 5] != b"CD001" {
+            return Ok(Some(0));
+        }
+        Ok(None)
+    }
 }
 
 // ---------------------------------------------------------------------------
