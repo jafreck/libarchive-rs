@@ -596,18 +596,26 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
+static constexpr size_t kWriteBufCap = 64ULL * 1024ULL * 1024ULL;
+
+std::vector<uint8_t> make_write_buf() {
+    std::vector<uint8_t> buf(kWriteBufCap, 0);
+    for (size_t i = 0; i < buf.size(); i += 4096) buf[i] = 0;
+    return buf;
+}
+
 int generate_canonical_archives(const fs::path& fixtures_dir) {
     const EngineVTable* c_eng = libarchive_c_engine_vtable();
-    void* state = c_eng->create();
+    auto out_buf = make_write_buf();
     FixtureStore store{fixtures_dir, {}, {}, {}, {}, {}};
     fs::path adir = fixtures_dir / "archives";
     fs::create_directories(adir);
 
     auto emit = [&](const char* filename, const char* bundle_name, WriteSpec spec) {
-        c_eng->write_archive(state, store.bundle(bundle_name), &spec, 0, nullptr);
-        ByteSlice out = c_eng->last_output(state);
-        if (out.len == 0) { std::fprintf(stderr, "0-byte archive for %s\n", filename); std::exit(1); }
-        write_bytes(adir / filename, out.data, out.len);
+        size_t used = 0;
+        c_eng->write_archive(store.bundle(bundle_name), &spec, out_buf.data(), out_buf.size(), &used);
+        if (used == 0) { std::fprintf(stderr, "0-byte archive for %s\n", filename); std::exit(1); }
+        write_bytes(adir / filename, out_buf.data(), used);
     };
 
     emit("pax_large_32m.tar",   "large_stream",     {"pax", nullptr, nullptr, nullptr, 1});
@@ -655,13 +663,12 @@ int generate_canonical_archives(const fs::path& fixtures_dir) {
         {"auto_3.cpio",   {"newc", nullptr, nullptr, nullptr, 1}},
     };
     for (const auto& [fname, spec] : protos) {
-        c_eng->write_archive(state, EntryList{mini, found}, &spec, 0, nullptr);
-        ByteSlice o = c_eng->last_output(state);
-        write_bytes(adir / fname, o.data, o.len);
+        size_t used = 0;
+        c_eng->write_archive(EntryList{mini, found}, &spec, out_buf.data(), out_buf.size(), &used);
+        write_bytes(adir / fname, out_buf.data(), used);
     }
 
     materialize_disk_tree(fixtures_dir / "disk_tree", store.owned_bundle("disk_tree_1500"));
-    c_eng->destroy(state);
     std::fprintf(stderr, "[gen] Generated canonical archives and disk_tree in %s\n", fixtures_dir.c_str());
     return 0;
 }
@@ -669,7 +676,7 @@ int generate_canonical_archives(const fs::path& fixtures_dir) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string engine_name = "c", fixtures_dir, filter, scratch_root;
+    std::string engine_name = "c", fixtures_dir, filter;
     bool smoke = false, gen_archives = false, print_version = false;
     int override_samples = -1, override_warmup = -1;
 
@@ -682,7 +689,6 @@ int main(int argc, char** argv) {
         if (a == "--engine") engine_name = next_val("--engine");
         else if (a == "--fixtures") fixtures_dir = next_val("--fixtures");
         else if (a == "--filter") filter = next_val("--filter");
-        else if (a == "--scratch-dir") scratch_root = next_val("--scratch-dir");
         else if (a == "--smoke") smoke = true;
         else if (a == "--generate-archives") gen_archives = true;
         else if (a == "--print-version") print_version = true;
@@ -705,10 +711,10 @@ int main(int argc, char** argv) {
     if (gen_archives) return generate_canonical_archives(fs::path(fixtures_dir));
 
     FixtureStore store{fs::path(fixtures_dir), {}, {}, {}, {}, {}};
-    void* state = eng->create();
+    auto out_buf = make_write_buf();
+    size_t out_used = 0;
     const EngineVTable* verifier_eng = libarchive_c_engine_vtable();
-    void* verifier_state = (engine_name == "c") ? state : verifier_eng->create();
-    if (scratch_root.empty()) scratch_root = (fs::path(fixtures_dir).parent_path() / "scratch").string();
+    fs::path scratch_root = fs::path(fixtures_dir).parent_path() / "scratch";
     fs::create_directories(scratch_root);
 
     std::cout << "{\n  \"engine\": \"" << engine_name << "\",\n"
@@ -735,7 +741,7 @@ int main(int argc, char** argv) {
             auto run_one = [&](bool verify, EngineChecksum* out_chk) -> double {
                 fs::path ext_dir;
                 if (w.kind == Kind::DiskExtract) {
-                    ext_dir = fs::path(scratch_root) / (std::string("ext_") + engine_name);
+                    ext_dir = scratch_root / (std::string("ext_") + engine_name);
                     std::error_code ec;
                     fs::remove_all(ext_dir, ec);
                     fs::create_directories(ext_dir);
@@ -746,19 +752,19 @@ int main(int argc, char** argv) {
                     EngineChecksum tmp{};
                     switch (w.kind) {
                         case Kind::Read:
-                            sink ^= eng->read_archive(state, store.archive(w.input_name), &w.rspec, v, &tmp); break;
+                            sink ^= eng->read_archive(store.archive(w.input_name), &w.rspec, v, &tmp); break;
                         case Kind::Write:
-                            sink ^= eng->write_archive(state, store.bundle(w.input_name), &w.wspec, v, &tmp); break;
+                            sink ^= eng->write_archive(store.bundle(w.input_name), &w.wspec, out_buf.data(), out_buf.size(), &out_used); break;
                         case Kind::Autodetect:
-                            sink ^= eng->autodetect_batch(state, store.batch(w.input_name), v, &tmp); break;
+                            sink ^= eng->autodetect_batch(store.batch(w.input_name), v, &tmp); break;
                         case Kind::Match:
                             sink ^= eng->match_run(match_prep, kMatchExcludes, 10, kMatchIncludes, 10, kMatchCutoffMtime, v, &tmp); break;
                         case Kind::LinkResolve:
-                            sink ^= eng->linkresolve(state, store.bundle(w.input_name), w.sub_arg, v, &tmp); break;
+                            sink ^= eng->linkresolve(store.bundle(w.input_name), w.sub_arg, v, &tmp); break;
                         case Kind::DiskRead:
-                            sink ^= eng->disk_read(state, disk_dir.c_str(), v, &tmp); break;
+                            sink ^= eng->disk_read(disk_dir.c_str(), v, &tmp); break;
                         case Kind::DiskExtract:
-                            sink ^= eng->disk_extract(state, store.archive(w.input_name), ext_dir.c_str(), v, &tmp); break;
+                            sink ^= eng->disk_extract(store.archive(w.input_name), ext_dir.c_str(), v, &tmp); break;
                         case Kind::MtRead: break;
                     }
                     if (v && out_chk) *out_chk = tmp;
@@ -774,13 +780,12 @@ int main(int argc, char** argv) {
             if (match_prep) eng->match_destroy(match_prep);
 
             if (w.kind == Kind::Write) {
-                ByteSlice produced = eng->last_output(state);
                 EngineChecksum wire_chk{};
-                verifier_eng->read_archive(verifier_state, produced, &w.rspec, 1, &wire_chk);
+                verifier_eng->read_archive(ByteSlice{out_buf.data(), out_used}, &w.rspec, 1, &wire_chk);
                 chk.entry_count = wire_chk.entry_count;
                 chk.logical_bytes = wire_chk.logical_bytes;
                 chk.digest_u64 = wire_chk.digest_u64;
-                chk.output_bytes = static_cast<int64_t>(produced.len);
+                chk.output_bytes = static_cast<int64_t>(out_used);
             }
         } else {
             ByteSliceList batch = store.batch(w.input_name);
@@ -805,7 +810,7 @@ int main(int argc, char** argv) {
                             size_t idx = next_item.fetch_add(1, std::memory_order_relaxed);
                             if (idx >= batch.count) break;
                             EngineChecksum tmp{};
-                            local_sink ^= eng->read_archive(state, batch.items[idx], &w.rspec, do_verify, &tmp);
+                            local_sink ^= eng->read_archive(batch.items[idx], &w.rspec, do_verify, &tmp);
                             if (do_verify) item_chks[idx] = tmp;
                         }
                         end_bar.wait();
@@ -855,7 +860,5 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "\n  ]\n}\n";
-    if (verifier_state != state) verifier_eng->destroy(verifier_state);
-    eng->destroy(state);
     return 0;
 }

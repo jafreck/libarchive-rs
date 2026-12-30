@@ -83,17 +83,14 @@ static inline uint64_t bench_fnv1a_u64(uint64_t h, uint64_t v) {
 }
 
 typedef struct {
-    const char* name;
     const char* (*version)(void);
     const char* (*version_details)(void);
-    void* (*create)(void);
-    void (*destroy)(void* state);
-    ByteSlice (*last_output)(void* state);
 
-    // 7 core libarchive primitives (read_archive is thread-safe for concurrent MT batches).
-    uint64_t (*read_archive)(void* state, ByteSlice bytes, const ReadSpec* spec, int verify, EngineChecksum* out);
-    uint64_t (*write_archive)(void* state, EntryList entries, const WriteSpec* spec, int verify, EngineChecksum* out);
-    uint64_t (*autodetect_batch)(void* state, ByteSliceList batch, int verify, EngineChecksum* out);
+    // 7 stateless libarchive primitives (read_archive is thread-safe for concurrent MT batches).
+    uint64_t (*read_archive)(ByteSlice bytes, const ReadSpec* spec, int verify, EngineChecksum* out);
+    uint64_t (*write_archive)(EntryList entries, const WriteSpec* spec,
+                              uint8_t* out_buf, size_t out_cap, size_t* out_used);
+    uint64_t (*autodetect_batch)(ByteSliceList batch, int verify, EngineChecksum* out);
 
     void* (*match_prepare)(EntryList entries);
     uint64_t (*match_run)(void* prepared, const char* const* excludes, size_t n_excludes,
@@ -101,9 +98,9 @@ typedef struct {
                           int64_t cutoff_mtime, int verify, EngineChecksum* out);
     void (*match_destroy)(void* prepared);
 
-    uint64_t (*linkresolve)(void* state, EntryList entries, int use_newc, int verify, EngineChecksum* out);
-    uint64_t (*disk_read)(void* state, const char* dir_path, int verify, EngineChecksum* out);
-    uint64_t (*disk_extract)(void* state, ByteSlice tar_bytes, const char* scratch_dir, int verify, EngineChecksum* out);
+    uint64_t (*linkresolve)(EntryList entries, int use_newc, int verify, EngineChecksum* out);
+    uint64_t (*disk_read)(const char* dir_path, int verify, EngineChecksum* out);
+    uint64_t (*disk_extract)(ByteSlice tar_bytes, const char* scratch_dir, int verify, EngineChecksum* out);
 } EngineVTable;
 
 const EngineVTable* libarchive_c_engine_vtable(void);

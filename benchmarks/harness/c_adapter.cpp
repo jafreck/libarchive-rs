@@ -12,8 +12,6 @@
 
 namespace {
 
-static constexpr size_t WRITE_BUF_CAPACITY = 64ULL * 1024ULL * 1024ULL;
-
 inline void check_ok(struct archive* a, int rc, const char* ctx) {
     if (rc != ARCHIVE_OK && rc != ARCHIVE_WARN) {
         std::fprintf(stderr, "C libarchive error in %s: rc=%d msg=%s\n",
@@ -68,16 +66,7 @@ void populate_entry(struct archive_entry* e, const EntrySpec& s, bool allow_hard
     }
 }
 
-struct CState {
-    std::vector<uint8_t> out_buf;
-    size_t out_used = 0;
-
-    CState() : out_buf(WRITE_BUF_CAPACITY, 0) {
-        for (size_t i = 0; i < out_buf.size(); i += 4096) out_buf[i] = 0;
-    }
-};
-
-uint64_t c_read_archive(void* /*state*/, ByteSlice bytes, const ReadSpec* spec, int verify, EngineChecksum* out) {
+uint64_t c_read_archive(ByteSlice bytes, const ReadSpec* spec, int verify, EngineChecksum* out) {
     struct archive* a = archive_read_new();
     check_ok(a, archive_read_support_filter_all(a), "support_filter_all");
     if (spec->format_mode == 1) {
@@ -176,8 +165,8 @@ uint64_t c_read_archive(void* /*state*/, ByteSlice bytes, const ReadSpec* spec, 
     return sink ^ static_cast<uint64_t>(logical_bytes);
 }
 
-uint64_t c_write_archive(void* state, EntryList entries, const WriteSpec* spec, int verify, EngineChecksum* out) {
-    auto* st = static_cast<CState*>(state);
+uint64_t c_write_archive(EntryList entries, const WriteSpec* spec,
+                         uint8_t* out_buf, size_t out_cap, size_t* out_used) {
     struct archive* a = archive_write_new();
     check_ok(a, archive_write_set_format_by_name(a, spec->format_name), spec->format_name);
 
@@ -198,11 +187,10 @@ uint64_t c_write_archive(void* state, EntryList entries, const WriteSpec* spec, 
         check_ok(a, archive_write_set_passphrase(a, spec->passphrase), "set_passphrase");
     }
 
-    st->out_used = 0;
-    check_ok(a, archive_write_open_memory(a, st->out_buf.data(), st->out_buf.size(), &st->out_used), "write_open_memory");
+    size_t used = 0;
+    check_ok(a, archive_write_open_memory(a, out_buf, out_cap, &used), "write_open_memory");
 
     struct archive_entry* e = archive_entry_new();
-    int64_t logical_bytes = 0;
     bool allow_hl = spec->allow_hardlink != 0;
     for (size_t i = 0; i < entries.count; ++i) {
         const EntrySpec& s = entries.items[i];
@@ -220,7 +208,6 @@ uint64_t c_write_archive(void* state, EntryList entries, const WriteSpec* spec, 
                 ptr += static_cast<size_t>(n);
                 rem -= static_cast<size_t>(n);
             }
-            logical_bytes += static_cast<int64_t>(s.payload.len);
         }
         check_ok(a, archive_write_finish_entry(a), "write_finish_entry");
     }
@@ -229,20 +216,13 @@ uint64_t c_write_archive(void* state, EntryList entries, const WriteSpec* spec, 
     check_ok(a, archive_write_close(a), "write_close");
     archive_write_free(a);
 
-    if (verify && out) {
-        out->entry_count = static_cast<int64_t>(entries.count);
-        out->logical_bytes = logical_bytes;
-        out->output_bytes = static_cast<int64_t>(st->out_used);
-        out->digest_u64 = 0;
-    }
-    uint64_t sink = static_cast<uint64_t>(st->out_used);
-    if (st->out_used > 0) {
-        sink ^= static_cast<uint64_t>(st->out_buf[0]) ^ static_cast<uint64_t>(st->out_buf[st->out_used - 1]);
-    }
+    if (out_used) *out_used = used;
+    uint64_t sink = static_cast<uint64_t>(used);
+    if (used > 0) sink ^= static_cast<uint64_t>(out_buf[0]) ^ static_cast<uint64_t>(out_buf[used - 1]);
     return sink;
 }
 
-uint64_t c_autodetect_batch(void* /*state*/, ByteSliceList batch, int verify, EngineChecksum* out) {
+uint64_t c_autodetect_batch(ByteSliceList batch, int verify, EngineChecksum* out) {
     uint64_t sink = 0;
     uint64_t h = bench_fnv1a_init();
     int64_t total_bytes = 0;
@@ -328,7 +308,7 @@ uint64_t c_match_run(void* prepared, const char* const* excludes, size_t n_exclu
 
 void c_match_destroy(void* prepared) { delete static_cast<CMatchPrepared*>(prepared); }
 
-uint64_t c_linkresolve(void* /*state*/, EntryList entries, int use_newc, int verify, EngineChecksum* out) {
+uint64_t c_linkresolve(EntryList entries, int use_newc, int verify, EngineChecksum* out) {
     struct archive_entry_linkresolver* lr = archive_entry_linkresolver_new();
     archive_entry_linkresolver_set_strategy(
         lr, use_newc ? ARCHIVE_FORMAT_CPIO_SVR4_NOCRC : ARCHIVE_FORMAT_TAR_PAX_INTERCHANGE);
@@ -382,7 +362,7 @@ uint64_t c_linkresolve(void* /*state*/, EntryList entries, int use_newc, int ver
     return static_cast<uint64_t>(emitted) ^ (static_cast<uint64_t>(hardlinked) << 16);
 }
 
-uint64_t c_disk_read(void* /*state*/, const char* dir_path, int verify, EngineChecksum* out) {
+uint64_t c_disk_read(const char* dir_path, int verify, EngineChecksum* out) {
     struct archive* disk = archive_read_disk_new();
     check_ok(disk, archive_read_disk_set_symlink_physical(disk), "disk symlink_physical");
     check_ok(disk, archive_read_disk_set_behavior(
@@ -446,7 +426,7 @@ uint64_t c_disk_read(void* /*state*/, const char* dir_path, int verify, EngineCh
     return sink ^ static_cast<uint64_t>(logical_bytes);
 }
 
-uint64_t c_disk_extract(void* /*state*/, ByteSlice tar_bytes, const char* scratch_dir, int verify, EngineChecksum* out) {
+uint64_t c_disk_extract(ByteSlice tar_bytes, const char* scratch_dir, int verify, EngineChecksum* out) {
     char saved_cwd[4096];
     if (!getcwd(saved_cwd, sizeof(saved_cwd)) || chdir(scratch_dir) != 0) {
         std::fprintf(stderr, "chdir(%s) failed\n", scratch_dir);
@@ -512,19 +492,12 @@ uint64_t c_disk_extract(void* /*state*/, ByteSlice tar_bytes, const char* scratc
     return sink ^ static_cast<uint64_t>(entry_count);
 }
 
-void* c_create(void) { return new CState(); }
-void c_destroy(void* state) { delete static_cast<CState*>(state); }
 const char* c_version(void) { return archive_version_string(); }
 const char* c_version_details(void) { return archive_version_details(); }
-ByteSlice c_last_output(void* state) {
-    auto* st = static_cast<CState*>(state);
-    return ByteSlice{st->out_buf.data(), st->out_used};
-}
 
 static const EngineVTable kCEngineVTable = {
-    "c",         c_version,       c_version_details, c_create,        c_destroy,
-    c_last_output, c_read_archive, c_write_archive,   c_autodetect_batch,
-    c_match_prepare, c_match_run, c_match_destroy,   c_linkresolve,   c_disk_read,
+    c_version,       c_version_details, c_read_archive, c_write_archive, c_autodetect_batch,
+    c_match_prepare, c_match_run,       c_match_destroy, c_linkresolve,   c_disk_read,
     c_disk_extract,
 };
 

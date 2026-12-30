@@ -19,8 +19,6 @@ use libarchive::{
     ARCHIVE_READDISK_NO_XATTR,
 };
 
-const WRITE_BUF_CAPACITY: usize = 64 * 1024 * 1024;
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ByteSlice {
@@ -108,18 +106,12 @@ pub struct WriteSpec {
 
 #[repr(C)]
 pub struct EngineVTable {
-    pub name: *const c_char,
     pub version: extern "C" fn() -> *const c_char,
     pub version_details: extern "C" fn() -> *const c_char,
-    pub create: extern "C" fn() -> *mut c_void,
-    pub destroy: extern "C" fn(*mut c_void),
-    pub last_output: extern "C" fn(*mut c_void) -> ByteSlice,
-    pub read_archive:
-        extern "C" fn(*mut c_void, ByteSlice, *const ReadSpec, c_int, *mut EngineChecksum) -> u64,
+    pub read_archive: extern "C" fn(ByteSlice, *const ReadSpec, c_int, *mut EngineChecksum) -> u64,
     pub write_archive:
-        extern "C" fn(*mut c_void, EntryList, *const WriteSpec, c_int, *mut EngineChecksum) -> u64,
-    pub autodetect_batch:
-        extern "C" fn(*mut c_void, ByteSliceList, c_int, *mut EngineChecksum) -> u64,
+        extern "C" fn(EntryList, *const WriteSpec, *mut u8, usize, *mut usize) -> u64,
+    pub autodetect_batch: extern "C" fn(ByteSliceList, c_int, *mut EngineChecksum) -> u64,
     pub match_prepare: extern "C" fn(EntryList) -> *mut c_void,
     pub match_run: extern "C" fn(
         *mut c_void,
@@ -132,11 +124,9 @@ pub struct EngineVTable {
         *mut EngineChecksum,
     ) -> u64,
     pub match_destroy: extern "C" fn(*mut c_void),
-    pub linkresolve:
-        extern "C" fn(*mut c_void, EntryList, c_int, c_int, *mut EngineChecksum) -> u64,
-    pub disk_read: extern "C" fn(*mut c_void, *const c_char, c_int, *mut EngineChecksum) -> u64,
-    pub disk_extract:
-        extern "C" fn(*mut c_void, ByteSlice, *const c_char, c_int, *mut EngineChecksum) -> u64,
+    pub linkresolve: extern "C" fn(EntryList, c_int, c_int, *mut EngineChecksum) -> u64,
+    pub disk_read: extern "C" fn(*const c_char, c_int, *mut EngineChecksum) -> u64,
+    pub disk_extract: extern "C" fn(ByteSlice, *const c_char, c_int, *mut EngineChecksum) -> u64,
 }
 
 // SAFETY: EngineVTable holds only function pointers and static C string pointers.
@@ -213,26 +203,7 @@ fn populate_entry(e: &mut ArchiveEntry, s: &EntrySpec, allow_hardlink: bool) {
     }
 }
 
-struct RustState {
-    out_buf: Vec<u8>,
-    out_used: usize,
-}
-
-impl RustState {
-    fn new() -> Self {
-        let mut out_buf = vec![0u8; WRITE_BUF_CAPACITY];
-        for i in (0..out_buf.len()).step_by(4096) {
-            out_buf[i] = 0;
-        }
-        Self {
-            out_buf,
-            out_used: 0,
-        }
-    }
-}
-
 extern "C" fn rust_read_archive(
-    _state: *mut c_void,
     bytes: ByteSlice,
     spec_ptr: *const ReadSpec,
     verify: c_int,
@@ -343,24 +314,23 @@ extern "C" fn rust_read_archive(
 }
 
 extern "C" fn rust_write_archive(
-    state: *mut c_void,
     entries_list: EntryList,
     spec_ptr: *const WriteSpec,
-    verify: c_int,
-    out: *mut EngineChecksum,
+    out_buf_ptr: *mut u8,
+    out_cap: usize,
+    out_used: *mut usize,
 ) -> u64 {
-    let st = unsafe { &mut *state.cast::<RustState>() };
     let spec = unsafe { &*spec_ptr };
     let entries = if entries_list.count == 0 || entries_list.items.is_null() {
         &[]
     } else {
         unsafe { slice::from_raw_parts(entries_list.items, entries_list.count) }
     };
+    let out_buf = unsafe { slice::from_raw_parts_mut(out_buf_ptr, out_cap) };
     let format_name = unsafe { opt_cstr(spec.format_name) }.expect("format_name");
     let allow_hl = spec.allow_hardlink != 0;
 
     let mut used: usize = 0;
-    let mut logical_bytes: i64 = 0;
     {
         let mut writer = ArchiveWriter::new();
         write_set_format_by_name(&mut writer, format_name).expect("set_format_by_name");
@@ -376,7 +346,7 @@ extern "C" fn rust_write_archive(
             writer.set_passphrase(pass).expect("set_passphrase");
         }
         writer
-            .open_memory(&mut st.out_buf[..], &mut used)
+            .open_memory(out_buf, &mut used)
             .expect("write open_memory");
 
         let mut entry = ArchiveEntry::new();
@@ -386,31 +356,23 @@ extern "C" fn rust_write_archive(
             if s.filetype == AE_IFREG && !(s.is_hardlink != 0 && allow_hl) && s.payload.len > 0 {
                 let payload = unsafe { s.payload.as_slice() };
                 writer.write_data_all(payload).expect("write_data_all");
-                logical_bytes += payload.len() as i64;
             }
             writer.finish_entry().expect("finish_entry");
         }
         writer.close().expect("write close");
     }
-    st.out_used = used;
 
-    if verify != 0 {
-        if let Some(o) = unsafe { out.as_mut() } {
-            o.entry_count = entries.len() as i64;
-            o.logical_bytes = logical_bytes;
-            o.output_bytes = used as i64;
-            o.digest_u64 = 0;
-        }
+    if let Some(u) = unsafe { out_used.as_mut() } {
+        *u = used;
     }
     let mut sink = used as u64;
     if used > 0 {
-        sink ^= u64::from(st.out_buf[0]) ^ u64::from(st.out_buf[used - 1]);
+        sink ^= u64::from(out_buf[0]) ^ u64::from(out_buf[used - 1]);
     }
     sink
 }
 
 extern "C" fn rust_autodetect_batch(
-    _state: *mut c_void,
     batch: ByteSliceList,
     verify: c_int,
     out: *mut EngineChecksum,
@@ -532,7 +494,6 @@ extern "C" fn rust_match_destroy(prepared: *mut c_void) {
 }
 
 extern "C" fn rust_linkresolve(
-    _state: *mut c_void,
     entries_list: EntryList,
     use_newc: c_int,
     verify: c_int,
@@ -601,7 +562,6 @@ extern "C" fn rust_linkresolve(
 }
 
 extern "C" fn rust_disk_read(
-    _state: *mut c_void,
     dir_path: *const c_char,
     verify: c_int,
     out: *mut EngineChecksum,
@@ -671,7 +631,6 @@ extern "C" fn rust_disk_read(
 }
 
 extern "C" fn rust_disk_extract(
-    _state: *mut c_void,
     tar_bytes: ByteSlice,
     scratch_dir: *const c_char,
     verify: c_int,
@@ -759,31 +718,9 @@ extern "C" fn rust_version_details() -> *const c_char {
         .as_ptr()
 }
 
-extern "C" fn rust_create() -> *mut c_void {
-    Box::into_raw(Box::new(RustState::new())).cast()
-}
-
-extern "C" fn rust_destroy(state: *mut c_void) {
-    if !state.is_null() {
-        unsafe { drop(Box::from_raw(state.cast::<RustState>())) };
-    }
-}
-
-extern "C" fn rust_last_output(state: *mut c_void) -> ByteSlice {
-    let st = unsafe { &*state.cast::<RustState>() };
-    ByteSlice {
-        data: st.out_buf.as_ptr(),
-        len: st.out_used,
-    }
-}
-
 static RUST_ENGINE_VTABLE: EngineVTable = EngineVTable {
-    name: c"rust".as_ptr(),
     version: rust_version,
     version_details: rust_version_details,
-    create: rust_create,
-    destroy: rust_destroy,
-    last_output: rust_last_output,
     read_archive: rust_read_archive,
     write_archive: rust_write_archive,
     autodetect_batch: rust_autodetect_batch,
