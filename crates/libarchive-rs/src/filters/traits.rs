@@ -60,7 +60,7 @@ pub struct FilterHeaderMetadata {
 }
 
 /// Resource and security bounds enforced by [`crate::filters::chain::FilterChain`] and
-/// [`FilterNode`].
+/// internal filter nodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FilterLimits {
     /// Maximum number of stacked read filters above the bottom `none` layer.
@@ -201,7 +201,7 @@ pub trait ReadSource {
     }
 
     /// Optional zero-copy view of `[start..start + len]` within an in-memory
-    /// source, used after advancing the cursor in [`crate::filters::chain::FilterNode::take_slice`].
+    /// source, used after advancing the cursor in `FilterNode::take_slice`.
     fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
         let _ = (start, len);
         None

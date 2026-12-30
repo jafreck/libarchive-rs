@@ -772,6 +772,18 @@ define_bitflags! {
     }
 }
 
+impl ExtractFlags {
+    /// Recommended safe extraction flags: preserves permissions and timestamps
+    /// while blocking `..` traversal, symlink escapes, and absolute paths.
+    pub const SECURE_DEFAULT: Self = Self(
+        ARCHIVE_EXTRACT_PERM
+            | ARCHIVE_EXTRACT_TIME
+            | ARCHIVE_EXTRACT_SECURE_NODOTDOT
+            | ARCHIVE_EXTRACT_SECURE_SYMLINKS
+            | ARCHIVE_EXTRACT_SECURE_NOABSOLUTEPATHS,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Read-disk behavior flags (archive.h: ARCHIVE_READDISK_*)
 // ---------------------------------------------------------------------------

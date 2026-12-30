@@ -20,8 +20,8 @@ use libarchive_cli::fe::{
     lafe_errc, lafe_getline, lafe_getprogname, lafe_readpassphrase, lafe_setprogname, lafe_warnc,
     lafe_warnc_to, LineReader, Zeroizing,
 };
-use libarchive_rs::core::time::unix_to_local_with_tz;
-use libarchive_rs::{
+use libarchive_rs::compat::unix_to_local_with_tz;
+use libarchive_rs::compat::{
     archive_version_details, ArchiveEntry, ArchiveMetadata, ArchiveReadDisk, ArchiveReader,
     ArchiveReaderExt, ArchiveResult, ArchiveStatus, ArchiveWriteDisk, ArchiveWriter,
     ArchiveWriterExt, ExtractFlags, LinkResolver, LocalTimeZone, AE_IFBLK, AE_IFCHR, AE_IFDIR,
@@ -2557,7 +2557,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    use libarchive_rs::AE_IFLNK;
+    use libarchive_rs::compat::AE_IFLNK;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
     static CWD_LOCK: Mutex<()> = Mutex::new(());

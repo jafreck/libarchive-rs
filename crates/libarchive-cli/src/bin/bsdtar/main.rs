@@ -18,7 +18,7 @@ use std::process::ExitCode;
 
 use libarchive_cli::fe::err::format_warnc;
 use libarchive_cli::fe::{lafe_getprogname, lafe_setprogname};
-use libarchive_rs::archive_version_details;
+use libarchive_rs::compat::archive_version_details;
 
 use crate::cmdline::{parse_args, CmdlineError, CmdlineOutcome};
 use crate::config::{Bsdtar, BSDTAR_VERSION_STRING, DEFAULT_TAPE_DISPLAY};
@@ -227,7 +227,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use libarchive_cli::fe::{lafe_setmode, Zeroizing};
-    use libarchive_rs::{
+    use libarchive_rs::compat::{
         support_filter_all, support_format_all, ArchiveEntry, ArchiveReader, ArchiveStatus,
         FilterCode, FormatCode, AE_IFREG,
     };
@@ -585,7 +585,10 @@ mod tests {
         let summary = inspect_archive(&archive, None);
         assert_eq!(summary.entries.len(), 1);
         assert_eq!(summary.entries[0].0, link.to_str().unwrap());
-        assert_eq!(summary.entries[0].1 & libarchive_rs::AE_IFMT, AE_IFREG);
+        assert_eq!(
+            summary.entries[0].1 & libarchive_rs::compat::AE_IFMT,
+            AE_IFREG
+        );
         assert_eq!(summary.entries[0].3, b"dereferenced payload");
     }
 

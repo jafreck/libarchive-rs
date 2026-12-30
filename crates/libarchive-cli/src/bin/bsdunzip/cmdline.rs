@@ -12,7 +12,7 @@ use libarchive_cli::fe::{lafe_warnc_to, Zeroizing};
 
 /// `bsdunzip` version string matching `BSDUNZIP_VERSION_STRING` in upstream
 /// `CMakeLists.txt`.
-pub const BSDUNZIP_VERSION_STRING: &str = libarchive_rs::ARCHIVE_VERSION_ONLY_STRING;
+pub const BSDUNZIP_VERSION_STRING: &str = libarchive_rs::compat::ARCHIVE_VERSION_ONLY_STRING;
 
 /// Usage text matching `usage()` in `unzip/bsdunzip.c`.
 pub const USAGE_TEXT: &str = concat!(
@@ -26,7 +26,7 @@ pub fn format_version() -> String {
     format!(
         "bsdunzip {} - {} ",
         BSDUNZIP_VERSION_STRING,
-        libarchive_rs::archive_version_details()
+        libarchive_rs::compat::archive_version_details()
     )
 }
 

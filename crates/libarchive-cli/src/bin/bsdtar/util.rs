@@ -8,7 +8,7 @@ use std::env;
 use std::io::{self, Read, Write};
 
 use libarchive_cli::fe::{lafe_errc, lafe_readpassphrase, lafe_warnc, Zeroizing};
-use libarchive_rs::{ArchiveEntry, LocalTimeZone, AE_IFBLK, AE_IFCHR};
+use libarchive_rs::compat::{ArchiveEntry, LocalTimeZone, AE_IFBLK, AE_IFCHR};
 
 use crate::config::{Bsdtar, OPTFLAG_ABSOLUTE_PATHS};
 use crate::subst;
@@ -761,7 +761,7 @@ pub fn list_item_verbose<W: Write + ?Sized>(
 mod tests {
     use std::io::Cursor;
 
-    use libarchive_rs::{AE_IFDIR, AE_IFLNK, AE_IFREG};
+    use libarchive_rs::compat::{AE_IFDIR, AE_IFLNK, AE_IFREG};
 
     use super::*;
 
