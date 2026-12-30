@@ -16,6 +16,7 @@
 //! - `2`: CLI usage or I/O error
 
 mod create;
+mod hash;
 mod inspect;
 mod json;
 mod linkresolver;
@@ -142,7 +143,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<(), ProbeError> {
             writeln!(
                 out,
                 "libarchive-probe {}",
-                libarchive::archive_version_string()
+                libarchive_rs::archive_version_string()
             )
             .map_err(|e| ProbeError::Cli(format!("failed to write output: {e}")))?;
             Ok(())

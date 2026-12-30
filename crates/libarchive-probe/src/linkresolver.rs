@@ -9,7 +9,7 @@
 use std::ffi::OsString;
 use std::io::Write;
 
-use libarchive::{ArchiveEntry, FormatCode, LinkResolver, AE_IFREG};
+use libarchive_rs::{ArchiveEntry, FormatCode, LinkResolver, AE_IFREG};
 
 use crate::json::JsonWriter;
 use crate::{read_spec_bytes, split_flag_value, ProbeError};
