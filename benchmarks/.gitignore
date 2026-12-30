@@ -1,0 +1,13 @@
+.baseline/
+build/
+harness/build/
+harness/build-max/
+fixtures/
+results/
+rust-adapter/target/
+rust-adapter/Cargo.lock
+scratch/
+__pycache__/
+*.pyc
+*.o
+*.a

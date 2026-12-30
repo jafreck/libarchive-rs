@@ -1,0 +1,20 @@
+[package]
+name = "libarchive-rs-bench-adapter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+libarchive = { path = "../../crates/libarchive" }
+
+[profile.max]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
