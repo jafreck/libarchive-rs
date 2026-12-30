@@ -598,7 +598,7 @@ impl Rar5ReadFormat {
         while total + window <= SFX_MAX_READAHEAD {
             let buf = ctx.peek(window)?;
             if buf.len() < window {
-                if buf.len() >= 0x40 {
+                if buf.len() >= RAR5_SIGNATURE_LEN {
                     // Scan the remaining tail directly before failing.
                     let mut pos = 0usize;
                     while pos + RAR5_SIGNATURE_LEN <= buf.len() {
