@@ -118,6 +118,24 @@ impl ReadSource for SliceReadSource<'_> {
         self.pos = target as usize;
         Ok(target as u64)
     }
+
+    #[inline]
+    fn as_remaining_slice(&self) -> Option<&[u8]> {
+        if self.chunk_size.is_none() && self.skippable {
+            Some(&self.data[self.pos..])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        if self.chunk_size.is_none() && self.skippable {
+            self.data.get(start..start.checked_add(len)?)
+        } else {
+            None
+        }
+    }
 }
 
 /// Non-seekable [`ReadSource`] wrapping any [`std::io::Read`].
@@ -308,6 +326,16 @@ impl ReadFilter for NoneReadFilter<'_> {
 
     fn close(&mut self) -> ArchiveResult<()> {
         self.source.close()
+    }
+
+    #[inline]
+    fn as_remaining_slice(&self) -> Option<&[u8]> {
+        self.source.as_remaining_slice()
+    }
+
+    #[inline]
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        self.source.slice_at(start, len)
     }
 }
 

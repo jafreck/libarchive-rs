@@ -2203,20 +2203,18 @@ impl ReadFormat for TarReadFormat {
                 continue;
             }
 
-            buf.resize(max_want, 0);
-            let n = ctx.read_into(&mut buf[..max_want])?;
+            let n = ctx.take_slice(max_want)?;
             if n == 0 {
                 buf.clear();
                 let msg = "Truncated tar archive detected while reading data";
                 ctx.set_error(ARCHIVE_ERRNO_MISC, msg);
                 return Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, msg));
             }
-            buf.truncate(n);
             let front = self.sparse_list.front_mut().unwrap();
             front.remaining -= n as i64;
             front.offset += n as i64;
             self.entry_bytes_remaining -= n as i64;
-            return Ok(ReadDataStatus::Data {
+            return Ok(ReadDataStatus::StreamSlice {
                 offset: block_offset,
                 len: n,
             });

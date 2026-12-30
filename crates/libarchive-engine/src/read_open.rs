@@ -432,6 +432,24 @@ impl ReadSource for MemoryReadSource<'_> {
         self.pos = target as usize;
         Ok(target as u64)
     }
+
+    #[inline]
+    fn as_remaining_slice(&self) -> Option<&[u8]> {
+        if self.allow_skip && self.read_size >= self.data.len() {
+            Some(&self.data[self.pos..])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        if self.allow_skip && self.read_size >= self.data.len() {
+            self.data.get(start..start.checked_add(len)?)
+        } else {
+            None
+        }
+    }
 }
 
 /// Owned `'static` variant of [`MemoryReadSource`] backed by a `Vec<u8>`.
@@ -514,6 +532,24 @@ impl ReadSource for OwnedMemoryReadSource {
         let pos = view.seek(offset, whence)?;
         self.pos = view.pos;
         Ok(pos)
+    }
+
+    #[inline]
+    fn as_remaining_slice(&self) -> Option<&[u8]> {
+        if self.allow_skip && self.read_size >= self.data.len() {
+            Some(&self.data[self.pos..])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        if self.allow_skip && self.read_size >= self.data.len() {
+            self.data.get(start..start.checked_add(len)?)
+        } else {
+            None
+        }
     }
 }
 

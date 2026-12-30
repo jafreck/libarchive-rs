@@ -192,9 +192,8 @@ impl ReadFormat for RawReadFormat {
         let max_chunk = usize::try_from(remaining_to_max)
             .unwrap_or(usize::MAX)
             .min(RAW_STREAM_CHUNK_SIZE);
-        buf.resize(max_chunk, 0);
 
-        let n = ctx.read_into(&mut buf[..max_chunk])?;
+        let n = ctx.take_slice(max_chunk)?;
         if n == 0 {
             self.end_of_file = true;
             buf.clear();
@@ -203,7 +202,6 @@ impl ReadFormat for RawReadFormat {
             });
         }
 
-        buf.truncate(n);
         let start_offset = self.offset;
         let n_i64 = i64::try_from(n)
             .map_err(|_| ArchiveError::fatal(ERRNO_RANGE, "Raw stream offset overflow"))?;
@@ -212,7 +210,7 @@ impl ReadFormat for RawReadFormat {
             .checked_add(n_i64)
             .ok_or_else(|| ArchiveError::fatal(ERRNO_RANGE, "Raw stream offset overflow"))?;
 
-        Ok(ReadDataStatus::Data {
+        Ok(ReadDataStatus::StreamSlice {
             offset: start_offset,
             len: n,
         })

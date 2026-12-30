@@ -5862,7 +5862,7 @@ impl ReadFormat for Rar4ReadFormat {
             let mut scratch = Vec::new();
             loop {
                 match self.read_data(ctx, &mut scratch)? {
-                    ReadDataStatus::Data { .. } => continue,
+                    ReadDataStatus::Data { .. } | ReadDataStatus::StreamSlice { .. } => continue,
                     ReadDataStatus::Warn { .. } => {
                         status = ArchiveStatus::Warn;
                         continue;

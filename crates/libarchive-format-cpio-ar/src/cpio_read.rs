@@ -758,15 +758,13 @@ impl ReadFormat for CpioReadFormat {
         if self.entry_bytes_remaining > 0 {
             let max_chunk = STREAM_CHUNK_SIZE as i64;
             let to_read = self.entry_bytes_remaining.min(max_chunk) as usize;
-            buf.resize(to_read, 0);
-            let bytes_read = ctx.read_into(&mut buf[..to_read])?;
+            let bytes_read = ctx.take_slice(to_read)?;
             if bytes_read == 0 {
                 return Err(ArchiveError::fatal(
                     ARCHIVE_ERRNO_FILE_FORMAT,
                     "Truncated cpio file data",
                 ));
             }
-            buf.truncate(bytes_read);
             let offset = self.entry_offset;
             let read_i64 = i64::try_from(bytes_read).map_err(|_| {
                 ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "CPIO entry offset overflow")
@@ -775,7 +773,7 @@ impl ReadFormat for CpioReadFormat {
                 ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "CPIO entry offset overflow")
             })?;
             self.entry_bytes_remaining -= read_i64;
-            Ok(ReadDataStatus::Data {
+            Ok(ReadDataStatus::StreamSlice {
                 offset,
                 len: bytes_read,
             })

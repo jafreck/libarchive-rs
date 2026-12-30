@@ -345,15 +345,13 @@ impl ReadFormat for ArReadFormat {
     ) -> ArchiveResult<ReadDataStatus> {
         if self.entry_bytes_remaining > 0 {
             let to_read = self.entry_bytes_remaining.min(STREAM_CHUNK_SIZE as i64) as usize;
-            buf.resize(to_read, 0);
-            let bytes_read = ctx.read_into(&mut buf[..to_read])?;
+            let bytes_read = ctx.take_slice(to_read)?;
             if bytes_read == 0 {
                 return Err(ArchiveError::fatal(
                     ARCHIVE_ERRNO_MISC,
                     "Truncated ar archive",
                 ));
             }
-            buf.truncate(bytes_read);
             let offset = self.entry_offset;
             let read_i64 = i64::try_from(bytes_read)
                 .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "AR entry offset overflow"))?;
@@ -361,7 +359,7 @@ impl ReadFormat for ArReadFormat {
                 ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "AR entry offset overflow")
             })?;
             self.entry_bytes_remaining -= read_i64;
-            Ok(ReadDataStatus::Data {
+            Ok(ReadDataStatus::StreamSlice {
                 offset,
                 len: bytes_read,
             })
