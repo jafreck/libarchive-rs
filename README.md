@@ -1,6 +1,6 @@
 # libarchive-rs
 
-[![License: BSD-2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](https://github.com/libarchive/libarchive/blob/v3.8.12/COPYING)
+[![License: BSD-2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](LICENSE)
 
 A 100% safe-Rust (`#![forbid(unsafe_code)]`) drop-in replacement for **[libarchive](https://github.com/libarchive/libarchive) 3.8.12**, providing both the streaming archive library and the four BSD command-line utilities (`bsdtar`, `bsdcpio`, `bsdcat`, and `bsdunzip`).
 
@@ -16,7 +16,7 @@ A 100% safe-Rust (`#![forbid(unsafe_code)]`) drop-in replacement for **[libarchi
 
 ## Quickstart
 
-Requires Rust (2021 edition). Build the release CLI binaries from source:
+Requires Rust 1.89+ (2021 edition). Build the release CLI binaries from source:
 
 ```sh
 cargo build --workspace --bins --all-features --locked --release
@@ -35,21 +35,15 @@ Run the utilities from `./target/release/`:
 
 ### Library Usage
 
-The unified facade crate lives in [`crates/libarchive`](crates/libarchive):
+The library crate lives in [`crates/libarchive-rs`](crates/libarchive-rs) (`libarchive-rs`, with C-parity APIs also available under `libarchive_rs::compat`):
 
 ```rust
-use std::path::Path;
-use libarchive::{ArchiveEntry, ArchiveReader, ArchiveReaderExt, ArchiveStatus};
+use libarchive_rs::Reader;
 
-let mut reader = ArchiveReader::new();
-reader.support_filter_all()?;
-reader.support_format_all()?;
-reader.open_filename(Some(Path::new("archive.tar.gz")), 10_240)?;
-
-let mut entry = ArchiveEntry::new();
-while reader.next_header_into(&mut entry)? != ArchiveStatus::Eof {
-    println!("{}", entry.pathname().unwrap_or("<non-utf8>"));
-    reader.read_data_skip()?;
+let mut reader = Reader::open("archive.tar.gz")?;
+while let Some(entry) = reader.next_entry()? {
+    println!("{} ({} bytes)", entry.pathname().unwrap_or("<non-utf8>"), entry.size());
+    entry.skip()?;
 }
 ```
 
