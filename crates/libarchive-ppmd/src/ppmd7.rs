@@ -89,7 +89,7 @@ impl Ppmd7zRangeDec {
         self.code
     }
 
-    #[inline]
+    #[inline(always)]
     fn normalize<R: ByteIn>(&mut self, reader: &mut R) {
         while self.range < K_TOP_VALUE && self.range != 0 {
             self.code = (self.code << 8) | u32::from(reader.read_byte());
@@ -99,7 +99,7 @@ impl Ppmd7zRangeDec {
 }
 
 impl PpmdRangeDecoder for Ppmd7zRangeDec {
-    #[inline]
+    #[inline(always)]
     fn get_threshold(&mut self, total: u32) -> Option<u32> {
         if total == 0 {
             return None;
@@ -111,14 +111,14 @@ impl PpmdRangeDecoder for Ppmd7zRangeDec {
         Some(self.code / self.range)
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode<R: ByteIn>(&mut self, reader: &mut R, start: u32, size: u32) {
         self.code = self.code.wrapping_sub(start.wrapping_mul(self.range));
         self.range = self.range.wrapping_mul(size);
         self.normalize(reader);
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode_bit<R: ByteIn>(&mut self, reader: &mut R, size0: u32) -> Result<u32, PpmdError> {
         if self.range == 0 {
             return Err(PpmdError::CorruptStream);
@@ -290,7 +290,7 @@ impl Ppmd7zRangeEnc {
         self.cache_size = 1;
     }
 
-    #[inline]
+    #[inline(always)]
     fn shift_low<W: ByteOut>(&mut self, writer: &mut W) {
         let low32 = self.low as u32;
         let carry = (self.low >> 32) as u8;
@@ -311,7 +311,7 @@ impl Ppmd7zRangeEnc {
     }
 
     /// Encodes a symbol occupying `[start, start + size)` out of `total`.
-    #[inline]
+    #[inline(always)]
     pub fn encode<W: ByteOut>(&mut self, writer: &mut W, start: u32, size: u32, total: u32) {
         debug_assert!(total > 0 && size > 0);
         self.range /= total;
@@ -395,8 +395,13 @@ pub struct Ppmd7 {
     ns2bs_indx: [u8; 256],
     hb2_flag: [u8; 256],
     dummy_see: PpmdSee,
-    see: [[PpmdSee; 16]; 25],
+    see: [[PpmdSee; 16]; 32],
     bin_summ: [[u16; 64]; 128],
+    char_mask: [u8; 256],
+    char_mask_gen: u8,
+    ps: [u32; 256],
+    ps_freq: [u8; 256],
+    succ_ps: [u32; PPMD7_MAX_ORDER as usize + 1],
 }
 
 impl Default for Ppmd7 {
@@ -461,8 +466,13 @@ impl Ppmd7 {
             ns2bs_indx,
             hb2_flag,
             dummy_see: PpmdSee::default(),
-            see: [[PpmdSee::default(); 16]; 25],
+            see: [[PpmdSee::default(); 16]; 32],
             bin_summ: [[0; 64]; 128],
+            char_mask: [0; 256],
+            char_mask_gen: 0,
+            ps: [0; 256],
+            ps_freq: [0; 256],
+            succ_ps: [0; PPMD7_MAX_ORDER as usize + 1],
         }
     }
 
@@ -586,30 +596,40 @@ impl Ppmd7 {
 
     // ---- Low-level safe arena accessors ----
 
-    #[inline]
-    fn read_u16(&self, off: u32) -> u16 {
-        let i = off as usize;
-        u16::from_le_bytes([self.mem[i], self.mem[i + 1]])
+    #[inline(always)]
+    fn next_char_mask_gen(&mut self) -> u8 {
+        let next = self.char_mask_gen.wrapping_add(1);
+        if next == 0 {
+            self.char_mask.fill(0);
+            self.char_mask_gen = 1;
+            1
+        } else {
+            self.char_mask_gen = next;
+            next
+        }
     }
 
-    #[inline]
+    #[inline(always)]
+    fn read_u16(&self, off: u32) -> u16 {
+        let i = off as usize;
+        let bytes: [u8; 2] = self.mem[i..i + 2].try_into().unwrap();
+        u16::from_le_bytes(bytes)
+    }
+
+    #[inline(always)]
     fn write_u16(&mut self, off: u32, val: u16) {
         let i = off as usize;
         self.mem[i..i + 2].copy_from_slice(&val.to_le_bytes());
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_u32(&self, off: u32) -> u32 {
         let i = off as usize;
-        u32::from_le_bytes([
-            self.mem[i],
-            self.mem[i + 1],
-            self.mem[i + 2],
-            self.mem[i + 3],
-        ])
+        let bytes: [u8; 4] = self.mem[i..i + 4].try_into().unwrap();
+        u32::from_le_bytes(bytes)
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_u32(&mut self, off: u32, val: u32) {
         let i = off as usize;
         self.mem[i..i + 4].copy_from_slice(&val.to_le_bytes());
@@ -621,47 +641,59 @@ impl Ppmd7 {
     //   4..8: Stats: u32        (overlaps OneState.Successor)
     //   8..12: Suffix: u32
 
-    #[inline]
+    #[inline(always)]
+    fn read_ctx_header(&self, ctx: u32) -> (u16, u16, u32, u32) {
+        let i = ctx as usize;
+        let b: [u8; 12] = self.mem[i..i + 12].try_into().unwrap();
+        (
+            u16::from_le_bytes([b[0], b[1]]),
+            u16::from_le_bytes([b[2], b[3]]),
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            u32::from_le_bytes([b[8], b[9], b[10], b[11]]),
+        )
+    }
+
+    #[inline(always)]
     fn ctx_num_stats(&self, ctx: u32) -> u16 {
         self.read_u16(ctx)
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_set_num_stats(&mut self, ctx: u32, v: u16) {
         self.write_u16(ctx, v);
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_summ_freq(&self, ctx: u32) -> u16 {
         self.read_u16(ctx + 2)
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_set_summ_freq(&mut self, ctx: u32, v: u16) {
         self.write_u16(ctx + 2, v);
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_stats(&self, ctx: u32) -> u32 {
         self.read_u32(ctx + 4)
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_set_stats(&mut self, ctx: u32, v: u32) {
         self.write_u32(ctx + 4, v);
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_suffix(&self, ctx: u32) -> u32 {
         self.read_u32(ctx + 8)
     }
 
-    #[inline]
+    #[inline(always)]
     fn ctx_set_suffix(&mut self, ctx: u32, v: u32) {
         self.write_u32(ctx + 8, v);
     }
 
-    #[inline]
+    #[inline(always)]
     const fn ctx_one_state_ref(ctx: u32) -> u32 {
         ctx + 2
     }
@@ -671,55 +703,50 @@ impl Ppmd7 {
     //   1: Freq: u8
     //   2..6: Successor: u32 (SuccessorLow | SuccessorHigh << 16 in LE)
 
-    #[inline]
+    #[inline(always)]
     fn state_symbol(&self, st: u32) -> u8 {
         self.mem[st as usize]
     }
 
-    #[inline]
+    #[inline(always)]
     fn state_freq(&self, st: u32) -> u8 {
         self.mem[st as usize + 1]
     }
 
-    #[inline]
+    #[inline(always)]
     fn state_set_freq(&mut self, st: u32, freq: u8) {
         self.mem[st as usize + 1] = freq;
     }
 
-    #[inline]
+    #[inline(always)]
     fn state_successor(&self, st: u32) -> u32 {
         self.read_u32(st + 2)
     }
 
-    #[inline]
+    #[inline(always)]
     fn state_set_successor(&mut self, st: u32, v: u32) {
         self.write_u32(st + 2, v);
     }
 
-    #[inline]
+    #[inline(always)]
     fn read_state(&self, st: u32) -> PpmdState {
         let i = st as usize;
+        let b: [u8; 6] = self.mem[i..i + 6].try_into().unwrap();
         PpmdState {
-            symbol: self.mem[i],
-            freq: self.mem[i + 1],
-            successor: u32::from_le_bytes([
-                self.mem[i + 2],
-                self.mem[i + 3],
-                self.mem[i + 4],
-                self.mem[i + 5],
-            ]),
+            symbol: b[0],
+            freq: b[1],
+            successor: u32::from_le_bytes([b[2], b[3], b[4], b[5]]),
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn write_state(&mut self, st: u32, val: PpmdState) {
         let i = st as usize;
-        self.mem[i] = val.symbol;
-        self.mem[i + 1] = val.freq;
-        self.mem[i + 2..i + 6].copy_from_slice(&val.successor.to_le_bytes());
+        let s = val.successor.to_le_bytes();
+        self.mem[i..i + 6].copy_from_slice(&[val.symbol, val.freq, s[0], s[1], s[2], s[3]]);
     }
 
-    #[inline]
+    #[inline(always)]
     fn swap_states(&mut self, s1: u32, s2: u32) {
         let t1 = self.read_state(s1);
         let t2 = self.read_state(s2);
@@ -781,9 +808,9 @@ impl Ppmd7 {
         self.mem.copy_within(s..s + len, d);
     }
 
-    #[inline]
+    #[inline(always)]
     fn u2i(&self, nu: usize) -> usize {
-        usize::from(self.units2indx[nu - 1])
+        usize::from(self.units2indx[nu.wrapping_sub(1) & 127])
     }
 
     #[inline]
@@ -991,7 +1018,7 @@ impl Ppmd7 {
             }
         }
 
-        for (i, see_row) in self.see.iter_mut().enumerate() {
+        for (i, see_row) in self.see[..25].iter_mut().enumerate() {
             let shift = (PPMD_PERIOD_BITS - 4) as u8;
             let summ = ((5 * i + 10) << shift) as u16;
             see_row.fill(PpmdSee {
@@ -1006,11 +1033,10 @@ impl Ppmd7 {
         let mut c = self.min_context;
         let up_branch = self.state_successor(self.found_state);
         let found_sym = self.state_symbol(self.found_state);
-        let mut ps = [0u32; PPMD7_MAX_ORDER as usize + 1];
         let mut num_ps = 0usize;
 
         if !skip {
-            ps[num_ps] = self.found_state;
+            self.succ_ps[num_ps] = self.found_state;
             num_ps += 1;
         }
 
@@ -1020,12 +1046,19 @@ impl Ppmd7 {
                 break;
             }
             c = suffix;
-            let s = if self.ctx_num_stats(c) != 1 {
-                let mut s = self.ctx_stats(c);
-                while self.state_symbol(s) != found_sym {
-                    s += STATE_SIZE_U32;
+            let (c_ns, _, c_stats, _) = self.read_ctx_header(c);
+            let s = if c_ns != 1 {
+                let base_off = c_stats as usize;
+                let (chunks, _) =
+                    self.mem[base_off..base_off + usize::from(c_ns) * 6].as_chunks::<6>();
+                let mut found_idx = 0usize;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    if chunk[0] == found_sym {
+                        found_idx = idx;
+                        break;
+                    }
                 }
-                s
+                c_stats + (found_idx as u32) * STATE_SIZE_U32
             } else {
                 Self::ctx_one_state_ref(c)
             };
@@ -1037,20 +1070,26 @@ impl Ppmd7 {
                 }
                 break;
             }
-            ps[num_ps] = s;
+            self.succ_ps[num_ps] = s;
             num_ps += 1;
         }
 
         let up_symbol = self.mem[up_branch as usize];
-        let up_freq = if self.ctx_num_stats(c) == 1 {
+        let (c_ns, c_summ, c_stats, _) = self.read_ctx_header(c);
+        let up_freq = if c_ns == 1 {
             self.state_freq(Self::ctx_one_state_ref(c))
         } else {
-            let mut s = self.ctx_stats(c);
-            while self.state_symbol(s) != up_symbol {
-                s += STATE_SIZE_U32;
+            let base_off = c_stats as usize;
+            let (chunks, _) = self.mem[base_off..base_off + usize::from(c_ns) * 6].as_chunks::<6>();
+            let mut found_freq = 1u8;
+            for chunk in chunks {
+                if chunk[0] == up_symbol {
+                    found_freq = chunk[1];
+                    break;
+                }
             }
-            let cf = u32::from(self.state_freq(s)) - 1;
-            let s0 = u32::from(self.ctx_summ_freq(c)) - u32::from(self.ctx_num_stats(c)) - cf;
+            let cf = u32::from(found_freq) - 1;
+            let s0 = u32::from(c_summ) - u32::from(c_ns) - cf;
             let extra = if 2 * cf <= s0 {
                 u32::from(5 * cf > s0)
             } else {
@@ -1078,7 +1117,8 @@ impl Ppmd7 {
             self.write_state(Self::ctx_one_state_ref(c1), up_state);
             self.ctx_set_suffix(c1, c);
             num_ps -= 1;
-            self.state_set_successor(ps[num_ps], c1);
+            let ps_state = self.succ_ps[num_ps];
+            self.state_set_successor(ps_state, c1);
             c = c1;
         }
 
@@ -1086,38 +1126,45 @@ impl Ppmd7 {
     }
 
     fn update_model(&mut self) {
-        let mut f_successor = self.state_successor(self.found_state);
-        let found_sym = self.state_symbol(self.found_state);
-        let found_freq_initial = self.state_freq(self.found_state);
+        let found_st = self.read_state(self.found_state);
+        let mut f_successor = found_st.successor;
+        let found_sym = found_st.symbol;
+        let found_freq_initial = found_st.freq;
 
-        if found_freq_initial < MAX_FREQ / 4 && self.ctx_suffix(self.min_context) != 0 {
-            let c = self.ctx_suffix(self.min_context);
-            if self.ctx_num_stats(c) == 1 {
+        let min_suffix = self.ctx_suffix(self.min_context);
+        if found_freq_initial < MAX_FREQ / 4 && min_suffix != 0 {
+            let c = min_suffix;
+            let (c_ns, c_summ, c_stats, _) = self.read_ctx_header(c);
+            if c_ns == 1 {
                 let s = Self::ctx_one_state_ref(c);
                 let freq = self.state_freq(s);
                 if freq < 32 {
                     self.state_set_freq(s, freq + 1);
                 }
             } else {
-                let mut s = self.ctx_stats(c);
-                if self.state_symbol(s) != found_sym {
-                    loop {
-                        s += STATE_SIZE_U32;
-                        if self.state_symbol(s) == found_sym {
-                            break;
-                        }
-                    }
-                    let prev = s - STATE_SIZE_U32;
-                    if self.state_freq(s) >= self.state_freq(prev) {
-                        self.swap_states(s, prev);
-                        s = prev;
+                let base_off = c_stats as usize;
+                let (chunks, _) =
+                    self.mem[base_off..base_off + usize::from(c_ns) * 6].as_chunks::<6>();
+                let mut found_idx = 0usize;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    if chunk[0] == found_sym {
+                        found_idx = idx;
+                        break;
                     }
                 }
-                let freq = self.state_freq(s);
+                let mut s = c_stats + (found_idx as u32) * STATE_SIZE_U32;
+                let mut freq = chunks[found_idx][1];
+                if found_idx != 0 {
+                    let prev = s - STATE_SIZE_U32;
+                    if freq >= chunks[found_idx - 1][1] {
+                        self.swap_states(s, prev);
+                        s = prev;
+                        freq = self.state_freq(s);
+                    }
+                }
                 if freq < MAX_FREQ - 9 {
                     self.state_set_freq(s, freq + 2);
-                    let summ = self.ctx_summ_freq(c);
-                    self.ctx_set_summ_freq(c, summ.wrapping_add(2));
+                    self.ctx_set_summ_freq(c, c_summ.wrapping_add(2));
                 }
             }
         }
@@ -1162,14 +1209,15 @@ impl Ppmd7 {
         }
 
         if self.max_context != self.min_context {
-            let ns = usize::from(self.ctx_num_stats(self.min_context));
+            let (min_ns_u16, min_summ, _, _) = self.read_ctx_header(self.min_context);
+            let ns = usize::from(min_ns_u16);
             let found_freq = u32::from(self.state_freq(self.found_state));
-            let s0 =
-                u32::from(self.ctx_summ_freq(self.min_context)) - (ns as u32) - (found_freq - 1);
+            let s0 = u32::from(min_summ) - (ns as u32) - (found_freq - 1);
 
             let mut c = self.max_context;
             while c != self.min_context {
-                let ns1 = usize::from(self.ctx_num_stats(c));
+                let (ns1_u16, mut summ, mut c_stats, c_suffix) = self.read_ctx_header(c);
+                let ns1 = usize::from(ns1_u16);
                 if ns1 != 1 {
                     if (ns1 & 1) == 0 {
                         let old_nu = ns1 >> 1;
@@ -1179,16 +1227,15 @@ impl Ppmd7 {
                                 self.restart_model();
                                 return;
                             };
-                            let old_ptr = self.ctx_stats(c);
-                            self.copy_units(ptr, old_ptr, old_nu);
-                            self.insert_node(old_ptr, i);
+                            self.copy_units(ptr, c_stats, old_nu);
+                            self.insert_node(c_stats, i);
                             self.ctx_set_stats(c, ptr);
+                            c_stats = ptr;
                         }
                     }
-                    let summ = self.ctx_summ_freq(c);
                     let add1 = u16::from(2 * ns1 < ns);
                     let add2 = 2 * u16::from((4 * ns1 <= ns) && (usize::from(summ) <= 8 * ns1));
-                    self.ctx_set_summ_freq(c, summ.wrapping_add(add1).wrapping_add(add2));
+                    summ = summ.wrapping_add(add1).wrapping_add(add2);
                 } else {
                     let Some(s) = self.alloc_units(0) else {
                         self.restart_model();
@@ -1196,33 +1243,34 @@ impl Ppmd7 {
                     };
                     let mut st = self.read_state(Self::ctx_one_state_ref(c));
                     self.ctx_set_stats(c, s);
+                    c_stats = s;
                     if st.freq < MAX_FREQ / 4 - 1 {
                         st.freq <<= 1;
                     } else {
                         st.freq = MAX_FREQ - 4;
                     }
                     self.write_state(s, st);
-                    let summ = u16::from(st.freq)
+                    summ = u16::from(st.freq)
                         .wrapping_add(self.init_esc as u16)
                         .wrapping_add(u16::from(ns > 3));
-                    self.ctx_set_summ_freq(c, summ);
                 }
 
-                let c_summ = u32::from(self.ctx_summ_freq(c));
+                let c_summ = u32::from(summ);
                 let mut cf = 2 * found_freq * (c_summ + 6);
                 let sf = s0 + c_summ;
-                if cf < 6 * sf {
+                let final_summ = if cf < 6 * sf {
                     cf = 1 + u32::from(cf > sf) + u32::from(cf >= 4 * sf);
-                    self.ctx_set_summ_freq(c, self.ctx_summ_freq(c).wrapping_add(3));
+                    summ.wrapping_add(3)
                 } else {
                     cf = 4
                         + u32::from(cf >= 9 * sf)
                         + u32::from(cf >= 12 * sf)
                         + u32::from(cf >= 15 * sf);
-                    self.ctx_set_summ_freq(c, self.ctx_summ_freq(c).wrapping_add(cf as u16));
-                }
+                    summ.wrapping_add(cf as u16)
+                };
+                self.ctx_set_summ_freq(c, final_summ);
 
-                let s = self.ctx_stats(c) + (ns1 as u32) * STATE_SIZE_U32;
+                let s = c_stats + (ns1 as u32) * STATE_SIZE_U32;
                 self.write_state(
                     s,
                     PpmdState {
@@ -1233,7 +1281,7 @@ impl Ppmd7 {
                 );
                 self.ctx_set_num_stats(c, (ns1 + 1) as u16);
 
-                c = self.ctx_suffix(c);
+                c = c_suffix;
             }
         }
 
@@ -1325,19 +1373,19 @@ impl Ppmd7 {
         self.found_state = self.ctx_stats(self.min_context);
     }
 
+    #[inline(always)]
     fn make_esc_freq(&mut self, num_masked: usize) -> (SeeRef, u32) {
-        let min_num_stats = usize::from(self.ctx_num_stats(self.min_context));
+        let (min_ns_u16, min_summ, _, suffix) = self.read_ctx_header(self.min_context);
+        let min_num_stats = usize::from(min_ns_u16);
         let non_masked = min_num_stats - num_masked;
         if min_num_stats != 256 {
-            let suffix = self.ctx_suffix(self.min_context);
             let suffix_num_stats = usize::from(self.ctx_num_stats(suffix));
-            let row = usize::from(self.ns2indx[non_masked - 1]);
-            let col = usize::from(non_masked < suffix_num_stats.saturating_sub(min_num_stats))
-                + 2 * usize::from(
-                    usize::from(self.ctx_summ_freq(self.min_context)) < 11 * min_num_stats,
-                )
+            let row = usize::from(self.ns2indx[non_masked.wrapping_sub(1) & 255]) & 31;
+            let col = (usize::from(non_masked < suffix_num_stats.saturating_sub(min_num_stats))
+                + 2 * usize::from(usize::from(min_summ) < 11 * min_num_stats)
                 + 4 * usize::from(num_masked > non_masked)
-                + self.hi_bits_flag as usize;
+                + self.hi_bits_flag as usize)
+                & 15;
             let see = &mut self.see[row][col];
             let r = u32::from(see.summ >> see.shift);
             see.summ = see.summ.wrapping_sub(r as u16);
@@ -1348,33 +1396,34 @@ impl Ppmd7 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn see_mut(&mut self, r: SeeRef) -> &mut PpmdSee {
         match r {
-            SeeRef::Table(row, col) => &mut self.see[row][col],
+            SeeRef::Table(row, col) => &mut self.see[row & 31][col & 15],
             SeeRef::Dummy => &mut self.dummy_see,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn bin_summ_indices(&mut self) -> (usize, usize) {
-        let one_ref = Self::ctx_one_state_ref(self.min_context);
-        let one_freq = self.state_freq(one_ref);
-        let one_sym = self.state_symbol(one_ref);
+        let (_, one_sym_freq, _, suffix) = self.read_ctx_header(self.min_context);
+        let one_sym = one_sym_freq as u8;
+        let one_freq = (one_sym_freq >> 8) as u8;
         let found_sym = self.state_symbol(self.found_state);
-        let suffix_num_stats = usize::from(self.ctx_num_stats(self.ctx_suffix(self.min_context)));
+        let suffix_num_stats = usize::from(self.ctx_num_stats(suffix));
 
         self.hi_bits_flag = u32::from(self.hb2_flag[usize::from(found_sym)]);
-        let row = usize::from(one_freq - 1);
-        let col = self.prev_success as usize
-            + usize::from(self.ns2bs_indx[suffix_num_stats - 1])
+        let row = usize::from(one_freq.wrapping_sub(1)) & 127;
+        let col = (self.prev_success as usize
+            + usize::from(self.ns2bs_indx[suffix_num_stats.wrapping_sub(1) & 255])
             + self.hi_bits_flag as usize
             + 2 * usize::from(self.hb2_flag[usize::from(one_sym)])
-            + (((self.run_length as u32) >> 26) & 0x20) as usize;
+            + (((self.run_length as u32) >> 26) & 0x20) as usize)
+            & 63;
         (row, col)
     }
 
-    #[inline]
+    #[inline(always)]
     fn next_context(&mut self) {
         let c = self.state_successor(self.found_state);
         if self.order_fall == 0 && c > self.text {
@@ -1385,7 +1434,7 @@ impl Ppmd7 {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn update1(&mut self) {
         let mut s = self.found_state;
         let new_freq = self.state_freq(s) + 4;
@@ -1451,6 +1500,7 @@ impl Ppmd7 {
     /// - `Ok(Some(byte))` for a decoded byte (`0..=255`).
     /// - `Ok(None)` when the PPMd7 end-of-stream marker (`-1`) is decoded.
     /// - `Err(PpmdError::CorruptStream)` when range-coder counts are out of range (`-2`).
+    #[inline]
     pub fn decode_symbol<D: PpmdRangeDecoder, R: ByteIn>(
         &mut self,
         rc: &mut D,
@@ -1459,36 +1509,74 @@ impl Ppmd7 {
         if !self.initialized || self.mem.is_empty() {
             return Err(PpmdError::NotInitialized);
         }
+        self.decode_symbol_inner(rc, reader)
+    }
 
-        let mut char_mask = [true; 256];
-        let min_num_stats = usize::from(self.ctx_num_stats(self.min_context));
+    /// Decodes up to `out.len()` bytes into `out`, returning `(bytes_written, hit_eof)`.
+    pub fn decode_bytes<D: PpmdRangeDecoder, R: ByteIn>(
+        &mut self,
+        rc: &mut D,
+        reader: &mut R,
+        out: &mut [u8],
+    ) -> Result<(usize, bool), PpmdError> {
+        if !self.initialized || self.mem.is_empty() {
+            return Err(PpmdError::NotInitialized);
+        }
+        let mut produced = 0usize;
+        for slot in out.iter_mut() {
+            match self.decode_symbol_inner(rc, reader)? {
+                Some(sym) => {
+                    *slot = sym;
+                    produced += 1;
+                }
+                None => return Ok((produced, true)),
+            }
+        }
+        Ok((produced, false))
+    }
 
-        if min_num_stats != 1 {
-            let mut s = self.ctx_stats(self.min_context);
-            let summ_freq = u32::from(self.ctx_summ_freq(self.min_context));
+    #[inline(always)]
+    fn decode_symbol_inner<D: PpmdRangeDecoder, R: ByteIn>(
+        &mut self,
+        rc: &mut D,
+        reader: &mut R,
+    ) -> Result<Option<u8>, PpmdError> {
+        let min_ctx = self.min_context;
+        let (min_ns_u16, min_summ, base_stats, _) = self.read_ctx_header(min_ctx);
+        let min_num_stats = usize::from(min_ns_u16);
+
+        let mask_gen = if min_num_stats != 1 {
+            let summ_freq = u32::from(min_summ);
             let count = rc
                 .get_threshold(summ_freq)
                 .ok_or(PpmdError::CorruptStream)?;
-            let mut hi_cnt = u32::from(self.state_freq(s));
-            if count < hi_cnt {
-                rc.decode(reader, 0, hi_cnt);
-                self.found_state = s;
-                let symbol = self.state_symbol(s);
+            let base_off = base_stats as usize;
+            let states_bytes = &self.mem[base_off..base_off + min_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
+            let first_freq = u32::from(chunks[0][1]);
+            if count < first_freq {
+                let symbol = chunks[0][0];
+                rc.decode(reader, 0, first_freq);
+                self.found_state = base_stats;
                 self.update1_0();
                 return Ok(Some(symbol));
             }
             self.prev_success = 0;
-            for _ in 0..(min_num_stats - 1) {
-                s += STATE_SIZE_U32;
-                let freq = u32::from(self.state_freq(s));
+            let mut hi_cnt = first_freq;
+            let mut hit: Option<(usize, u32, u8)> = None;
+            for (idx, chunk) in chunks[1..].iter().enumerate() {
+                let freq = u32::from(chunk[1]);
                 hi_cnt += freq;
                 if hi_cnt > count {
-                    rc.decode(reader, hi_cnt - freq, freq);
-                    self.found_state = s;
-                    let symbol = self.state_symbol(s);
-                    self.update1();
-                    return Ok(Some(symbol));
+                    hit = Some((idx + 1, freq, chunk[0]));
+                    break;
                 }
+            }
+            if let Some((idx, freq, symbol)) = hit {
+                rc.decode(reader, hi_cnt - freq, freq);
+                self.found_state = base_stats + (idx as u32) * STATE_SIZE_U32;
+                self.update1();
+                return Ok(Some(symbol));
             }
             if count >= summ_freq || hi_cnt >= summ_freq {
                 return Err(PpmdError::CorruptStream);
@@ -1497,32 +1585,42 @@ impl Ppmd7 {
                 u32::from(self.hb2_flag[usize::from(self.state_symbol(self.found_state))]);
             rc.decode(reader, hi_cnt, summ_freq - hi_cnt);
 
-            let base_stats = self.ctx_stats(self.min_context);
-            for idx in 0..min_num_stats {
-                let sym = self.state_symbol(base_stats + (idx as u32) * STATE_SIZE_U32);
-                char_mask[usize::from(sym)] = false;
+            let gen = self.next_char_mask_gen();
+            let states_bytes = &self.mem[base_off..base_off + min_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
+            for chunk in chunks {
+                self.char_mask[usize::from(chunk[0])] = gen;
             }
+            gen
         } else {
             let (row, col) = self.bin_summ_indices();
-            let prob = self.bin_summ[row][col];
+            let prob = self.bin_summ[row & 127][col & 63];
+            let one_sym = min_summ as u8;
             if rc.decode_bit(reader, u32::from(prob))? == 0 {
-                self.bin_summ[row][col] = ppmd_update_prob_0(prob);
-                let one_ref = Self::ctx_one_state_ref(self.min_context);
-                self.found_state = one_ref;
-                let symbol = self.state_symbol(one_ref);
+                self.bin_summ[row & 127][col & 63] = ppmd_update_prob_0(prob);
+                self.found_state = Self::ctx_one_state_ref(min_ctx);
                 self.update_bin();
-                return Ok(Some(symbol));
+                return Ok(Some(one_sym));
             }
             let updated = ppmd_update_prob_1(prob);
-            self.bin_summ[row][col] = updated;
+            self.bin_summ[row & 127][col & 63] = updated;
             self.init_esc = u32::from(PPMD_K_EXP_ESCAPE[usize::from(updated >> 10)]);
-            let one_sym = self.state_symbol(Self::ctx_one_state_ref(self.min_context));
-            char_mask[usize::from(one_sym)] = false;
+            let gen = self.next_char_mask_gen();
+            self.char_mask[usize::from(one_sym)] = gen;
             self.prev_success = 0;
-        }
+            gen
+        };
 
+        self.decode_symbol_escape(rc, reader, mask_gen)
+    }
+
+    fn decode_symbol_escape<D: PpmdRangeDecoder, R: ByteIn>(
+        &mut self,
+        rc: &mut D,
+        reader: &mut R,
+        mask_gen: u8,
+    ) -> Result<Option<u8>, PpmdError> {
         loop {
-            let mut ps = [0u32; 256];
             let num_masked = usize::from(self.ctx_num_stats(self.min_context));
             let cur_num_stats = loop {
                 self.order_fall += 1;
@@ -1541,21 +1639,27 @@ impl Ppmd7 {
                 .checked_sub(num_masked)
                 .ok_or(PpmdError::CorruptStream)?;
             let mut hi_cnt = 0u32;
-            let mut s = self.ctx_stats(self.min_context);
+            let base_stats = self.ctx_stats(self.min_context);
+            let base_off = base_stats as usize;
+            let states_bytes = &self.mem[base_off..base_off + cur_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
             let mut i = 0usize;
-            let mut scanned = 0usize;
-            while i != num {
-                if scanned >= cur_num_stats {
-                    return Err(PpmdError::CorruptStream);
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let sym = chunk[0];
+                let freq = chunk[1];
+                let unmasked = u32::from(self.char_mask[usize::from(sym)] != mask_gen);
+                let mask = 0u32.wrapping_sub(unmasked);
+                hi_cnt += u32::from(freq) & mask;
+                let slot = i & 255;
+                self.ps[slot] = base_stats + (idx as u32) * STATE_SIZE_U32;
+                self.ps_freq[slot] = freq;
+                i += unmasked as usize;
+                if i == num {
+                    break;
                 }
-                scanned += 1;
-                let sym = self.state_symbol(s);
-                if char_mask[usize::from(sym)] {
-                    hi_cnt += u32::from(self.state_freq(s));
-                    ps[i] = s;
-                    i += 1;
-                }
-                s += STATE_SIZE_U32;
+            }
+            if i != num {
+                return Err(PpmdError::CorruptStream);
             }
 
             let (see_ref, esc_freq) = self.make_esc_freq(num_masked);
@@ -1564,17 +1668,16 @@ impl Ppmd7 {
 
             if count < hi_cnt {
                 let mut acc = 0u32;
-                let mut picked = ps[0];
-                let mut picked_freq = 0u32;
-                for &cand in &ps[..num] {
-                    let f = u32::from(self.state_freq(cand));
-                    acc += f;
+                let mut picked_idx = 0usize;
+                for (idx, &f_u8) in self.ps_freq[..num].iter().enumerate() {
+                    acc += u32::from(f_u8);
                     if acc > count {
-                        picked = cand;
-                        picked_freq = f;
+                        picked_idx = idx;
                         break;
                     }
                 }
+                let picked = self.ps[picked_idx & 255];
+                let picked_freq = u32::from(self.ps_freq[picked_idx & 255]);
                 rc.decode(reader, acc - picked_freq, picked_freq);
                 self.see_mut(see_ref).update();
                 self.found_state = picked;
@@ -1588,9 +1691,9 @@ impl Ppmd7 {
             rc.decode(reader, hi_cnt, freq_sum - hi_cnt);
             let see = self.see_mut(see_ref);
             see.summ = see.summ.wrapping_add(freq_sum as u16);
-            for &st in &ps[..i] {
-                let sym = self.state_symbol(st);
-                char_mask[usize::from(sym)] = false;
+            for idx in 0..i {
+                let sym = self.state_symbol(self.ps[idx]);
+                self.char_mask[usize::from(sym)] = mask_gen;
             }
         }
     }
@@ -1603,7 +1706,27 @@ impl Ppmd7 {
         writer: &mut W,
         symbol: u8,
     ) -> Result<(), PpmdError> {
-        self.encode_symbol_opt(rc, writer, Some(symbol))
+        if !self.initialized || self.mem.is_empty() {
+            return Err(PpmdError::NotInitialized);
+        }
+        self.encode_symbol_byte(rc, writer, symbol);
+        Ok(())
+    }
+
+    /// Encodes a slice of bytes using the 7zip range encoder.
+    pub fn encode_bytes<W: ByteOut>(
+        &mut self,
+        rc: &mut Ppmd7zRangeEnc,
+        writer: &mut W,
+        data: &[u8],
+    ) -> Result<(), PpmdError> {
+        if !self.initialized || self.mem.is_empty() {
+            return Err(PpmdError::NotInitialized);
+        }
+        for &b in data {
+            self.encode_symbol_byte(rc, writer, b);
+        }
+        Ok(())
     }
 
     /// Encodes the PPMd7 end-of-stream marker (`symbol = -1`).
@@ -1616,6 +1739,81 @@ impl Ppmd7 {
         self.encode_symbol_opt(rc, writer, None)
     }
 
+    #[inline(always)]
+    fn encode_symbol_byte<W: ByteOut>(
+        &mut self,
+        rc: &mut Ppmd7zRangeEnc,
+        writer: &mut W,
+        target: u8,
+    ) {
+        let min_ctx = self.min_context;
+        let (min_ns_u16, min_summ, base_stats, _) = self.read_ctx_header(min_ctx);
+        let min_num_stats = usize::from(min_ns_u16);
+
+        let mask_gen = if min_num_stats != 1 {
+            let summ_freq = u32::from(min_summ);
+            let base_off = base_stats as usize;
+            let states_bytes = &self.mem[base_off..base_off + min_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
+            let first_freq = u32::from(chunks[0][1]);
+            if chunks[0][0] == target {
+                rc.encode(writer, 0, first_freq, summ_freq);
+                self.found_state = base_stats;
+                self.update1_0();
+                return;
+            }
+            self.prev_success = 0;
+            let mut sum = first_freq;
+            let mut hit: Option<(usize, u32)> = None;
+            for (idx, chunk) in chunks[1..].iter().enumerate() {
+                let freq = u32::from(chunk[1]);
+                if chunk[0] == target {
+                    hit = Some((idx + 1, freq));
+                    break;
+                }
+                sum += freq;
+            }
+            if let Some((idx, freq)) = hit {
+                rc.encode(writer, sum, freq, summ_freq);
+                self.found_state = base_stats + (idx as u32) * STATE_SIZE_U32;
+                self.update1();
+                return;
+            }
+
+            self.hi_bits_flag =
+                u32::from(self.hb2_flag[usize::from(self.state_symbol(self.found_state))]);
+            let gen = self.next_char_mask_gen();
+            let states_bytes = &self.mem[base_off..base_off + min_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
+            for chunk in chunks {
+                self.char_mask[usize::from(chunk[0])] = gen;
+            }
+            rc.encode(writer, sum, summ_freq - sum, summ_freq);
+            gen
+        } else {
+            let (row, col) = self.bin_summ_indices();
+            let prob = self.bin_summ[row & 127][col & 63];
+            let one_sym = min_summ as u8;
+            if one_sym == target {
+                rc.encode_bit_0(writer, u32::from(prob));
+                self.bin_summ[row & 127][col & 63] = ppmd_update_prob_0(prob);
+                self.found_state = Self::ctx_one_state_ref(min_ctx);
+                self.update_bin();
+                return;
+            }
+            rc.encode_bit_1(writer, u32::from(prob));
+            let updated = ppmd_update_prob_1(prob);
+            self.bin_summ[row & 127][col & 63] = updated;
+            self.init_esc = u32::from(PPMD_K_EXP_ESCAPE[usize::from(updated >> 10)]);
+            let gen = self.next_char_mask_gen();
+            self.char_mask[usize::from(one_sym)] = gen;
+            self.prev_success = 0;
+            gen
+        };
+
+        self.encode_symbol_escape(rc, writer, Some(target), mask_gen);
+    }
+
     fn encode_symbol_opt<W: ByteOut>(
         &mut self,
         rc: &mut Ppmd7zRangeEnc,
@@ -1625,74 +1823,64 @@ impl Ppmd7 {
         if !self.initialized || self.mem.is_empty() {
             return Err(PpmdError::NotInitialized);
         }
+        if let Some(b) = symbol {
+            self.encode_symbol_byte(rc, writer, b);
+            return Ok(());
+        }
 
-        let target: i32 = match symbol {
-            Some(b) => i32::from(b),
-            None => -1,
-        };
+        let min_ctx = self.min_context;
+        let min_num_stats = usize::from(self.ctx_num_stats(min_ctx));
 
-        let mut char_mask = [true; 256];
-        let min_num_stats = usize::from(self.ctx_num_stats(self.min_context));
-
-        if min_num_stats != 1 {
-            let mut s = self.ctx_stats(self.min_context);
-            let summ_freq = u32::from(self.ctx_summ_freq(self.min_context));
-            let first_freq = u32::from(self.state_freq(s));
-            if i32::from(self.state_symbol(s)) == target {
-                rc.encode(writer, 0, first_freq, summ_freq);
-                self.found_state = s;
-                self.update1_0();
-                return Ok(());
-            }
+        let mask_gen = if min_num_stats != 1 {
+            let base_stats = self.ctx_stats(min_ctx);
+            let summ_freq = u32::from(self.ctx_summ_freq(min_ctx));
             self.prev_success = 0;
-            let mut sum = first_freq;
-            for _ in 0..(min_num_stats - 1) {
-                s += STATE_SIZE_U32;
-                let freq = u32::from(self.state_freq(s));
-                if i32::from(self.state_symbol(s)) == target {
-                    rc.encode(writer, sum, freq, summ_freq);
-                    self.found_state = s;
-                    self.update1();
-                    return Ok(());
-                }
-                sum += freq;
+            let base_off = base_stats as usize;
+            let gen = self.next_char_mask_gen();
+            let mut sum = 0u32;
+            let states_bytes = &self.mem[base_off..base_off + min_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
+            for chunk in chunks {
+                sum += u32::from(chunk[1]);
+                self.char_mask[usize::from(chunk[0])] = gen;
             }
-
             self.hi_bits_flag =
                 u32::from(self.hb2_flag[usize::from(self.state_symbol(self.found_state))]);
-            let base_stats = self.ctx_stats(self.min_context);
-            for idx in 0..min_num_stats {
-                let sym = self.state_symbol(base_stats + (idx as u32) * STATE_SIZE_U32);
-                char_mask[usize::from(sym)] = false;
-            }
             rc.encode(writer, sum, summ_freq - sum, summ_freq);
+            gen
         } else {
             let (row, col) = self.bin_summ_indices();
             let prob = self.bin_summ[row][col];
-            let one_ref = Self::ctx_one_state_ref(self.min_context);
+            let one_ref = Self::ctx_one_state_ref(min_ctx);
             let one_sym = self.state_symbol(one_ref);
-            if i32::from(one_sym) == target {
-                rc.encode_bit_0(writer, u32::from(prob));
-                self.bin_summ[row][col] = ppmd_update_prob_0(prob);
-                self.found_state = one_ref;
-                self.update_bin();
-                return Ok(());
-            }
             rc.encode_bit_1(writer, u32::from(prob));
             let updated = ppmd_update_prob_1(prob);
             self.bin_summ[row][col] = updated;
             self.init_esc = u32::from(PPMD_K_EXP_ESCAPE[usize::from(updated >> 10)]);
-            char_mask[usize::from(one_sym)] = false;
+            let gen = self.next_char_mask_gen();
+            self.char_mask[usize::from(one_sym)] = gen;
             self.prev_success = 0;
-        }
+            gen
+        };
 
+        self.encode_symbol_escape(rc, writer, None, mask_gen);
+        Ok(())
+    }
+
+    fn encode_symbol_escape<W: ByteOut>(
+        &mut self,
+        rc: &mut Ppmd7zRangeEnc,
+        writer: &mut W,
+        target: Option<u8>,
+        mask_gen: u8,
+    ) {
         loop {
             let num_masked = usize::from(self.ctx_num_stats(self.min_context));
             let cur_num_stats = loop {
                 self.order_fall += 1;
                 let suffix = self.ctx_suffix(self.min_context);
                 if suffix == 0 {
-                    return Ok(()); // EndMarker (symbol = -1)
+                    return; // EndMarker (symbol = -1)
                 }
                 self.min_context = suffix;
                 let ns = usize::from(self.ctx_num_stats(self.min_context));
@@ -1702,35 +1890,45 @@ impl Ppmd7 {
             };
 
             let (see_ref, esc_freq) = self.make_esc_freq(num_masked);
-            let mut s = self.ctx_stats(self.min_context);
+            let base_stats = self.ctx_stats(self.min_context);
+            let base_off = base_stats as usize;
+            let states_bytes = &self.mem[base_off..base_off + cur_num_stats * 6];
+            let (chunks, _) = states_bytes.as_chunks::<6>();
             let mut sum = 0u32;
-            let mut remaining = cur_num_stats;
-            while remaining != 0 {
-                let cur = self.state_symbol(s);
-                if i32::from(cur) == target {
-                    let low = sum;
-                    let s1 = s;
-                    let s1_freq = u32::from(self.state_freq(s1));
-                    while remaining != 0 {
-                        let sym = self.state_symbol(s);
-                        if char_mask[usize::from(sym)] {
-                            sum += u32::from(self.state_freq(s));
+
+            if let Some(target_b) = target {
+                let mut found: Option<(usize, u32, u32)> = None;
+                for (idx, chunk) in chunks.iter().enumerate() {
+                    let cur = chunk[0];
+                    if cur == target_b {
+                        let low = sum;
+                        let s1_freq = u32::from(chunk[1]);
+                        for tail in &chunks[idx..] {
+                            let unmasked =
+                                u32::from(self.char_mask[usize::from(tail[0])] != mask_gen);
+                            sum += u32::from(tail[1]) & 0u32.wrapping_sub(unmasked);
                         }
-                        s += STATE_SIZE_U32;
-                        remaining -= 1;
+                        found = Some((idx, low, s1_freq));
+                        break;
                     }
+                    let unmasked = u32::from(self.char_mask[usize::from(cur)] != mask_gen);
+                    sum += u32::from(chunk[1]) & 0u32.wrapping_sub(unmasked);
+                    self.char_mask[usize::from(cur)] = mask_gen;
+                }
+                if let Some((idx, low, s1_freq)) = found {
                     rc.encode(writer, low, s1_freq, sum + esc_freq);
                     self.see_mut(see_ref).update();
-                    self.found_state = s1;
+                    self.found_state = base_stats + (idx as u32) * STATE_SIZE_U32;
                     self.update2();
-                    return Ok(());
+                    return;
                 }
-                if char_mask[usize::from(cur)] {
-                    sum += u32::from(self.state_freq(s));
+            } else {
+                for chunk in chunks {
+                    let cur = chunk[0];
+                    let unmasked = u32::from(self.char_mask[usize::from(cur)] != mask_gen);
+                    sum += u32::from(chunk[1]) & 0u32.wrapping_sub(unmasked);
+                    self.char_mask[usize::from(cur)] = mask_gen;
                 }
-                char_mask[usize::from(cur)] = false;
-                s += STATE_SIZE_U32;
-                remaining -= 1;
             }
 
             rc.encode(writer, sum, esc_freq, sum + esc_freq);

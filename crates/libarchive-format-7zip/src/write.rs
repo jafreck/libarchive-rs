@@ -258,6 +258,8 @@ impl TempSink {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn flush_buf(&mut self) -> ArchiveResult<()> {
         if self.buf.is_empty() {
             return Ok(());
@@ -535,16 +537,14 @@ impl CompressorStream {
                 range_enc,
                 out,
             } => {
-                for &b in data {
-                    model.encode_symbol(range_enc, out, b).map_err(|err| {
-                        ArchiveError::fatal(
-                            ARCHIVE_ERRNO_MISC,
-                            format!("PPMd compression failed: {err}"),
-                        )
-                    })?;
-                    if let Some(err) = out.err.take() {
-                        return Err(err);
-                    }
+                model.encode_bytes(range_enc, out, data).map_err(|err| {
+                    ArchiveError::fatal(
+                        ARCHIVE_ERRNO_MISC,
+                        format!("PPMd compression failed: {err}"),
+                    )
+                })?;
+                if let Some(err) = out.err.take() {
+                    return Err(err);
                 }
                 Ok(())
             }
