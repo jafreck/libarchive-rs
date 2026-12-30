@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::Path;
 
 use base64::Engine as _;
-use libarchive::{
+use libarchive_rs::{
     write_add_filter_by_name, write_set_format_by_name, ArchiveEntry, ArchiveWriter, AE_IFBLK,
     AE_IFCHR, AE_IFDIR, AE_IFIFO, AE_IFLNK, AE_IFMT, AE_IFREG, AE_IFSOCK,
     ARCHIVE_ENTRY_ACL_TYPE_ACCESS, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, ARCHIVE_ENTRY_ACL_TYPE_NFS4,
@@ -667,8 +667,8 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use crate::hash::{sha256, to_hex_lower};
     use crate::inspect::{inspect_to_json, InspectArgs, DEFAULT_MAX_EXPAND_BYTES};
-    use libarchive_crypto::{sha256, to_hex_lower};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

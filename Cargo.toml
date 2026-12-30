@@ -1,27 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/libarchive-core",
-    "crates/libarchive-crypto",
-    "crates/libarchive-ppmd",
-    "crates/libarchive-fe",
-    "crates/libarchive-entry",
-    "crates/libarchive-filters",
-    "crates/libarchive-match",
-    "crates/libarchive-disk",
-    "crates/libarchive-engine",
-    "crates/libarchive-format-tar",
-    "crates/libarchive-format-cpio-ar",
-    "crates/libarchive-format-zip",
-    "crates/libarchive-format-7zip",
-    "crates/libarchive-format-iso9660",
-    "crates/libarchive-format-mtree-xar",
-    "crates/libarchive-format-legacy",
-    "crates/libarchive",
-    "crates/bsdtar",
-    "crates/bsdcpio",
-    "crates/bsdcat",
-    "crates/bsdunzip",
+    "crates/libarchive-rs",
+    "crates/libarchive-cli",
     "crates/libarchive-probe",
 ]
 
@@ -39,23 +20,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 # Internal workspace crates
-libarchive-core = { path = "crates/libarchive-core" }
-libarchive-crypto = { path = "crates/libarchive-crypto" }
-libarchive-ppmd = { path = "crates/libarchive-ppmd" }
-libarchive-fe = { path = "crates/libarchive-fe" }
-libarchive-entry = { path = "crates/libarchive-entry" }
-libarchive-filters = { path = "crates/libarchive-filters" }
-libarchive-match = { path = "crates/libarchive-match" }
-libarchive-disk = { path = "crates/libarchive-disk" }
-libarchive-engine = { path = "crates/libarchive-engine" }
-libarchive-format-tar = { path = "crates/libarchive-format-tar" }
-libarchive-format-cpio-ar = { path = "crates/libarchive-format-cpio-ar" }
-libarchive-format-zip = { path = "crates/libarchive-format-zip" }
-libarchive-format-7zip = { path = "crates/libarchive-format-7zip" }
-libarchive-format-iso9660 = { path = "crates/libarchive-format-iso9660" }
-libarchive-format-mtree-xar = { path = "crates/libarchive-format-mtree-xar" }
-libarchive-format-legacy = { path = "crates/libarchive-format-legacy" }
-libarchive = { path = "crates/libarchive" }
+libarchive-rs = { version = "0.1.0", path = "crates/libarchive-rs" }
 
 # Audited safe-API POSIX crates
 rustix = { version = "1.1.7", default-features = false, features = ["std"] }

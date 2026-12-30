@@ -1,0 +1,37 @@
+[package]
+name = "libarchive-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords = ["bsdtar", "bsdcpio", "bsdunzip", "bsdcat", "archive"]
+categories = ["command-line-utilities", "compression"]
+readme = "../../README.md"
+description = "Drop-in safe-Rust BSD archive CLI utilities (bsdtar, bsdcpio, bsdcat, bsdunzip)."
+
+[[bin]]
+name = "bsdtar"
+path = "src/bin/bsdtar/main.rs"
+
+[[bin]]
+name = "bsdcpio"
+path = "src/bin/bsdcpio/main.rs"
+
+[[bin]]
+name = "bsdcat"
+path = "src/bin/bsdcat/main.rs"
+
+[[bin]]
+name = "bsdunzip"
+path = "src/bin/bsdunzip/main.rs"
+
+[dependencies]
+libarchive-rs = { workspace = true }
+regex = { workspace = true }
+rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
+uzers = { workspace = true }
+zeroize = { workspace = true }
+
+[lints]
+workspace = true
