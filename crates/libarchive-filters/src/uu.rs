@@ -12,6 +12,9 @@
 
 use std::io::Write as _;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+
 use libarchive_core::codes::FilterCode;
 use libarchive_core::error::{ArchiveError, ArchiveResult, ARCHIVE_ERRNO_MISC};
 use libarchive_core::options::OptionOutcome;
@@ -648,6 +651,12 @@ impl<'a> UuReadFilter<'a> {
                     let line = &buf[..len];
                     if line.len() >= 3 && line.starts_with(b"===") {
                         self.state = DecodeState::Ignore;
+                    } else if !line.is_empty()
+                        && line.len().is_multiple_of(4)
+                        && line[0] != b'='
+                        && STANDARD.decode_vec(line, &mut self.out_buf).is_ok()
+                    {
+                        // Fast bulk decode succeeded.
                     } else {
                         let mut pos = 0usize;
                         while pos < line.len() {
@@ -700,6 +709,95 @@ impl<'a> UuReadFilter<'a> {
 
         Ok(())
     }
+
+    /// Fast bulk Base64 decoder that processes an entire peeked upstream chunk
+    /// directly into `dst`, avoiding per-line `peek`/`consume` and intermediate
+    /// buffer copies. Falls back to [`Self::fill_output`] on partial/unusual
+    /// lines or errors so edge-case semantics stay identical.
+    fn decode_base64_direct(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
+        let mut dst_pos = 0usize;
+        let mut cursor = 0usize;
+
+        {
+            let buf = self.upstream.peek(1)?;
+            if buf.is_empty() {
+                return Ok(0);
+            }
+
+            while cursor < buf.len() {
+                let rem = &buf[cursor..];
+                let dst_rem = dst.len() - dst_pos;
+
+                // Hot path: standard 76-char Base64 line terminated by '\n' (57 decoded bytes).
+                if rem.len() > 76
+                    && rem[76] == b'\n'
+                    && dst_rem >= 60
+                    && rem[0] != b'='
+                    && rem[75] != b'='
+                {
+                    if let Ok(57) = STANDARD.decode_slice(&rem[..76], &mut dst[dst_pos..]) {
+                        dst_pos += 57;
+                        cursor += 77;
+                        continue;
+                    }
+                }
+
+                // General fast line scan for other line lengths (e.g. 60/64 chars, CRLF, trailer).
+                let Some(rel) = rem.iter().position(|&b| b == b'\n' || b == b'\r') else {
+                    break;
+                };
+                let nl = if rem[rel] == b'\r' {
+                    if rel + 1 == rem.len() {
+                        // Ambiguous trailing '\r'; defer to `find_line_ahead`.
+                        break;
+                    }
+                    if rem[rel + 1] == b'\n' {
+                        2
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                let line = &rem[..rel];
+                let line_unconsumed = rel + nl;
+
+                if line.len() >= 3 && line.starts_with(b"===") {
+                    if line.iter().all(|&c| (0x20..=0x7F).contains(&c)) {
+                        self.state = DecodeState::Ignore;
+                        cursor += line_unconsumed;
+                    }
+                    break;
+                }
+
+                if line.is_empty() {
+                    cursor += line_unconsumed;
+                    continue;
+                }
+
+                let max_decoded = (line.len() / 4).saturating_mul(3).saturating_add(4);
+                if dst_rem < max_decoded {
+                    break;
+                }
+
+                if line.len().is_multiple_of(4) && line[0] != b'=' {
+                    if let Ok(n) = STANDARD.decode_slice(line, &mut dst[dst_pos..]) {
+                        dst_pos += n;
+                        cursor += line_unconsumed;
+                        continue;
+                    }
+                }
+
+                // Unusual padding, non-multiple-of-4 line, or error: defer to scalar path.
+                break;
+            }
+        }
+
+        if cursor > 0 {
+            self.upstream.consume(cursor as u64)?;
+        }
+        Ok(dst_pos)
+    }
 }
 
 impl ReadFilter for UuReadFilter<'_> {
@@ -721,6 +819,12 @@ impl ReadFilter for UuReadFilter<'_> {
         if self.out_pos >= self.out_buf.len() {
             if self.state == DecodeState::Ignore {
                 return Ok(0);
+            }
+            if self.state == DecodeState::ReadBase64 && dst.len() >= 64 {
+                let direct = self.decode_base64_direct(dst)?;
+                if direct > 0 || self.state == DecodeState::Ignore {
+                    return Ok(direct);
+                }
             }
             self.fill_output()?;
         }
