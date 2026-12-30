@@ -121,26 +121,26 @@ All **67/67 parity checks pass** in both profiles (exact entry counts, byte coun
 
 | Scope | Workloads | `default` (`Rust / C`) | `max` (`Rust / C`) |
 | --- | ---: | --- | --- |
-| **Container & Archive Engine (Uncompressed / Store)** | 27 | `1.08×` (`1.08× slower`) | `1.09×` (`1.09× slower`) |
-| **Compression Filters & Compressed Formats** | 28 | `1.37×` (`1.37× slower`) | `1.34×` (`1.34× slower`) |
-| **Core Subsystems (Auto-Detect / Match / LinkResolver)** | 4 | `1.44×` (`1.44× slower`) | `1.44×` (`1.44× slower`) |
-| **Real Disk I/O (ReadDisk / WriteDisk)** | 2 | `1.10×` (`1.10× slower`) | `1.06×` (`1.06× slower`) |
-| **Multithreaded Scaling (1/4/8T)** | 6 | `2.51×` (`2.51× slower`) | `2.41×` (`2.41× slower`) |
-| **All Workloads Combined** | **67** | **`1.31×` (`1.31× slower`)** | **`1.30×` (`1.30× slower`)** |
+| **Container & Archive Engine (Uncompressed / Store)** | 27 | `0.63×` (**1.58× faster**) | `0.63×` (**1.59× faster**) |
+| **Compression Filters & Compressed Formats** | 28 | `1.17×` (`1.17× slower`) | `1.14×` (`1.14× slower`) |
+| **Core Subsystems (Auto-Detect / Match / LinkResolver)** | 4 | `0.83×` (**1.21× faster**) | `0.86×` (**1.16× faster**) |
+| **Real Disk I/O (ReadDisk / WriteDisk)** | 2 | `0.97×` (**1.03× faster**) | `1.02×` (`1.02× slower`) |
+| **Multithreaded Scaling (1/4/8T)** | 6 | `1.99×` (`1.99× slower`) | `1.97×` (`1.97× slower`) |
+| **All Workloads Combined** | **67** | **`0.93×` (1.07× faster)** | **`0.93×` (1.08× faster)** |
 
 **Category Breakdown (`max` and `default` profiles, `Rust / C`):**
 
 | Category | Scope | Workloads | `max` (`Rust / C`) | `default` (`Rust / C`) | Highlights (`max` profile) |
 | --- | --- | ---: | --- | --- | --- |
-| TAR Family | `container` | 9 | `1.25×` (`1.25× slower`) | `1.18×` | PAX 5k write **1.56× faster** (`6.65` vs `10.5 ms`), large 32 MiB write & sparse write at parity (`0.99–1.00×`, `44.7 GiB/s`); 5k PAX/USTAR reads `1.22–1.25×`, large/sparse reads `2.16–2.97×` |
-| ZIP Uncompressed | `container` | 4 | `2.57×` (`2.57× slower`) | `2.58×` | Streamable store read `1.37×`, store write `1.81×`, seekable read `2.07×`; `zip64` 5k store read `8.52× slower` (`146` vs `17.2 ms`) |
-| Other Containers | `container` | 14 | `0.78×` (**1.28× faster**) | `0.80×` | `iso9660` read **5.26× faster**, `warc` read/write **1.92–3.13× faster**, `7zip` store read **1.61× faster**, `mtree` write/read **1.16–1.45× faster**, `cpio` write **1.43× faster**, `xar` read/write **1.11–1.41× faster** |
-| Compressed TAR Read | `compression` | 8 | `1.78×` (`1.78× slower`) | `1.83×` | Pure-Rust `tarZ` (LZW) **1.15× faster**, `tarbz2` at parity (`1.03×`); `tarxz` `1.28×` & `tarlz4` `1.33×`; `targz` `1.83×`, `tarzst` `3.26×`, `tarb64` `3.86×` |
-| Compressed TAR Write | `compression` | 10 | `1.06×` (`1.06× slower`) | `1.07×` | `tarb64` **7.69× faster** (`2.35 GiB/s`), `targz -1` **1.96× faster**, `tarxz -1`/`tarbz2`/`tarZ`/`targz -6`/`tarlz4` within `1–12%`; `tarzst` `2.85–4.65× slower` (`36.8%` vs `28.6–30.3%` ratio; `ruzstd` Fastest mode) |
-| Compressed Formats | `compression` | 10 | `1.36×` (`1.36× slower`) | `1.38×` | Encrypted `zip` AES-256 read **1.89× faster** & write **1.37× faster**, `zip` deflate write **1.11× faster** (`26.8%` vs `26.8%` ratio); `7zip` LZMA2 read `1.19×`, `zip` zstd write `1.18×`, `7zip` PPMd7 `2.08–2.12×`, `zip` zstd read `3.41×` |
-| Core Subsystems | `subsystems` | 4 | `1.44×` (`1.44× slower`) | `1.44×` | `LinkResolver` (`tar`) **1.05× faster**, `ArchiveMatch` 50k (`0.99×`) & `LinkResolver` (`newc`, `1.04×`) at parity; cold `autodetect_open_200` `4.36× slower` |
-| Disk I/O | `disk` | 2 | `1.06×` (`1.06× slower`) | `1.10×` | `ArchiveReadDisk` 1,500-file walk **1.05× faster** (`56.9` vs `59.6 ms`); TOCTOU-free `openat` `ArchiveWriteDisk` extract `1.17× slower` (`218` vs `186 ms`) |
-| Multithreaded (1/4/8T) | `multithreaded` | 6 | `2.41×` (`2.41× slower`) | `2.51×` | Stronger 8T scaling than C: `tar.gz` **6.79×** vs `6.34×` (`2.11×` at 8T), `zip` deflate **5.73×** vs `5.55×` (`2.58×` at 8T) |
+| TAR Family | `container` | 9 | `0.95×` (**1.05× faster**) | `0.94×` (**1.06× faster**) | PAX 5k write **1.60× faster** (`6.55` vs `10.5 ms`), all PAX/USTAR reads & skip faster (`0.90–0.97×`, 32 MiB read `51.3 GiB/s`); large 32 MiB write `1.27×` |
+| ZIP Uncompressed | `container` | 4 | `0.26×` (**3.79× faster**) | `0.27×` (**3.73× faster**) | All 4 faster than C: `zip64` 5k read **8.2× faster** (`2.13` vs `17.5 ms`), seekable read **5.2× faster** (`30.8 GiB/s`), store write **3.8× faster** (`23.9 GiB/s`), stream read **1.26× faster** |
+| Other Containers | `container` | 14 | `0.62×` (**1.61× faster**) | `0.62×` (**1.61× faster**) | `iso9660` read **11.4× faster**, `warc` read/write **2.0–6.1× faster**, `7zip` store read **1.62× faster**, `mtree` write/read **1.17–1.53× faster**, `cpio` write & `xar` read **1.41× faster**, `ar` read at parity (`0.99×`, `40.3 GiB/s`) |
+| Compressed TAR Read | `compression` | 8 | `1.24×` (`1.24× slower`) | `1.26×` | `tarb64` **2.09× faster** (`1.85 GiB/s`), pure-Rust `tarZ` (LZW) **1.15× faster**, `tarbz2` at parity (`1.05×`), `tarlz4` `1.18×`, `tarxz` `1.27×`, `targz_b64` `1.46×`, `targz` `1.72×`, `tarzst` `3.28×` |
+| Compressed TAR Write | `compression` | 10 | `1.06×` (`1.06× slower`) | `1.09×` | `tarb64` **7.78× faster** (`2.34 GiB/s`), `targz -1` **1.95× faster**, `tarxz -1`/`tarbz2`/`tarZ`/`targz -6`/`tarlz4` within `1–13%`; `tarzst` `2.84–4.66× slower` (`36.8%` vs `28.6–30.3%` ratio; `ruzstd` Fastest mode) |
+| Compressed Formats | `compression` | 10 | `1.16×` (`1.16× slower`) | `1.18×` | Encrypted `zip` AES-256 read **2.00× faster** & write **1.40× faster**, `zip` deflate write **1.14× faster** (`26.8%` vs `26.8%` ratio); `zip` zstd write `1.10×`, `7zip` PPMd7 `1.11–1.14×`, `7zip` LZMA2 read `1.21×`, `zip` zstd read `3.03×` |
+| Core Subsystems | `subsystems` | 4 | `0.86×` (**1.16× faster**) | `0.83×` (**1.21× faster**) | Cold `autodetect_open_200` **1.97× faster** (`0.636` vs `1.25 ms`), `LinkResolver` (`tar`) **1.04× faster**, `ArchiveMatch` 50k (`1.03×`) & `LinkResolver` (`newc`, `1.08×`) near parity |
+| Disk I/O | `disk` | 2 | `1.02×` (`1.02× slower`) | `0.97×` (**1.03× faster**) | `ArchiveReadDisk` 1,500-file walk **1.06× faster** (`55.7` vs `58.8 ms`); TOCTOU-free `openat` `ArchiveWriteDisk` extract `1.10×` (`max`, `218` vs `199 ms`) / `0.98×` (`default`) |
+| Multithreaded (1/4/8T) | `multithreaded` | 6 | `1.97×` (`1.97× slower`) | `1.99×` | Stronger 8T scaling than C: `tar.gz` **6.40×** vs `6.20×` (`1.94×` at 8T), `zip` deflate **6.78×** vs `5.98×` (`1.89×` at 8T) |
 
 Reproduce locally:
 
