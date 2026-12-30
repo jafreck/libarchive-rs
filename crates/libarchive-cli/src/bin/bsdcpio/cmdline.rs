@@ -8,7 +8,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt;
 
 use libarchive_cli::fe::{lafe_warnc, Zeroizing};
-use libarchive_rs::{ArchiveMatch, ExtractFlags};
+use libarchive_rs::compat::{ArchiveMatch, ExtractFlags};
 
 /// Maximum username/groupname length passed to OS database lookups.
 const MAX_OWNER_NAME_LEN: usize = 4_096;

@@ -13,7 +13,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use libarchive_cli::fe::{lafe_getprogname, lafe_setprogname, lafe_warnc_to};
-use libarchive_rs::{
+use libarchive_rs::compat::{
     archive_version_details, ArchiveEntry, ArchiveError, ArchiveReader, ArchiveReaderExt,
     ArchiveResult, ArchiveStatus, ARCHIVE_VERSION_ONLY_STRING,
 };
@@ -275,7 +275,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    use libarchive_rs::{
+    use libarchive_rs::compat::{
         set_format_raw, write_add_filter_by_name, ArchiveWriter, FilterCode, AE_IFREG,
     };
 

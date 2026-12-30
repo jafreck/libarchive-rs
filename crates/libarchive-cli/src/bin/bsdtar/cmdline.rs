@@ -8,7 +8,7 @@ use std::fmt;
 use std::path::Path;
 
 use libarchive_cli::fe::{lafe_setmode, lafe_warnc, Zeroizing};
-use libarchive_rs::{archive_parse_date, ExtractFlags, MatchFlags, ReadDiskFlags};
+use libarchive_rs::compat::{archive_parse_date, ExtractFlags, MatchFlags, ReadDiskFlags};
 
 use crate::config::{
     Bsdtar, GetoptState, TarOption, OPTFLAG_ABSOLUTE_PATHS, OPTFLAG_ACLS, OPTFLAG_AUTO_COMPRESS,
@@ -1457,7 +1457,7 @@ pub fn parse_args(bsdtar: &mut Bsdtar, args: Vec<String>) -> Result<CmdlineOutco
 #[cfg(test)]
 mod tests {
     use libarchive_cli::fe::lafe_getmode;
-    use libarchive_rs::{LocalTimeZone, AE_IFREG};
+    use libarchive_rs::compat::{LocalTimeZone, AE_IFREG};
 
     use super::*;
 
@@ -1771,15 +1771,15 @@ mod tests {
         )
         .unwrap();
 
-        let mut git_entry = libarchive_rs::ArchiveEntry::new();
+        let mut git_entry = libarchive_rs::compat::ArchiveEntry::new();
         git_entry.set_pathname(".git");
         assert!(b.matching.excluded(&git_entry).unwrap());
 
-        let mut tmp_entry = libarchive_rs::ArchiveEntry::new();
+        let mut tmp_entry = libarchive_rs::compat::ArchiveEntry::new();
         tmp_entry.set_pathname("foo.tmp");
         assert!(b.matching.excluded(&tmp_entry).unwrap());
 
-        let mut ok_entry = libarchive_rs::ArchiveEntry::new();
+        let mut ok_entry = libarchive_rs::compat::ArchiveEntry::new();
         ok_entry.set_pathname("main.rs");
         assert!(!b.matching.excluded(&ok_entry).unwrap());
     }

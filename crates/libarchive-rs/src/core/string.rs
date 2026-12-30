@@ -1563,6 +1563,7 @@ impl StringConvCache {
     }
 
     /// Obtain or create a converter from the current locale charset to `charset`.
+    #[allow(clippy::wrong_self_convention)]
     pub fn to_charset(
         &mut self,
         charset: &str,
@@ -1574,6 +1575,7 @@ impl StringConvCache {
     }
 
     /// Obtain or create a converter from `charset` to the current locale charset.
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_charset(
         &mut self,
         charset: &str,

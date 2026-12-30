@@ -55,7 +55,7 @@ pub use fflags::{
     UF_NODUMP, UF_NOUNLINK, UF_OFFLINE, UF_OPAQUE, UF_READONLY, UF_REPARSE, UF_SPARSE, UF_SYSTEM,
 };
 pub use link_resolver::{LinkResolver, LinkStrategy};
-pub use sparse::{SparseEntry, SparseList, DEFAULT_MAX_SPARSE_ENTRIES};
+pub use sparse::{SparseEntry, SparseList, SparseSpan, SparseSpanIter, DEFAULT_MAX_SPARSE_ENTRIES};
 pub use stat::{system_time_to_unix, EntryStat};
 pub use strmode::{format_strmode, format_strmode_bytes, STRMODE_LEN};
-pub use xattr::{XattrEntry, XattrList};
+pub use xattr::{XattrEntry, XattrLimits, XattrList};

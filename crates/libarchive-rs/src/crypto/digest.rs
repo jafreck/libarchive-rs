@@ -154,7 +154,7 @@ impl DigestOutput {
 
     /// Encodes the digest bytes as a lowercase hexadecimal string.
     #[must_use]
-    pub fn to_hex(&self) -> String {
+    pub fn to_hex(self) -> String {
         to_hex_lower(self.as_bytes())
     }
 }

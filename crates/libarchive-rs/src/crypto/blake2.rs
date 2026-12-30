@@ -129,7 +129,7 @@ impl Blake2sParam {
 
     /// Encodes the parameter block into eight little-endian 32-bit words.
     #[must_use]
-    pub fn to_words(&self) -> [u32; 8] {
+    pub fn to_words(self) -> [u32; 8] {
         let xof_le = self.xof_length.to_le_bytes();
         [
             u32::from_le_bytes([self.digest_length, self.key_length, self.fanout, self.depth]),

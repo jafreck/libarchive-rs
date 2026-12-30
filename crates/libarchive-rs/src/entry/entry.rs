@@ -2265,6 +2265,179 @@ impl ArchiveEntry {
     pub fn sparse_entries(&self) -> &[SparseEntry] {
         self.sparse.entries()
     }
+
+    // -----------------------------------------------------------------------
+    // Idiomatic Rust constructors, typed accessors, and fluent builders
+    // -----------------------------------------------------------------------
+
+    /// Create a regular-file entry with default mode `0o644` and `nlink = 1`.
+    pub fn new_file(path: impl AsRef<std::path::Path>, size: u64) -> Self {
+        let mut entry = Self::new();
+        entry.set_path(path);
+        entry.set_file_type(FileType::Regular);
+        entry.set_perm(0o644);
+        entry.set_nlink(1);
+        entry.set_size_u64(size);
+        entry
+    }
+
+    /// Create a directory entry with default mode `0o755` and `nlink = 2`.
+    pub fn new_directory(path: impl AsRef<std::path::Path>) -> Self {
+        let mut entry = Self::new();
+        entry.set_path(path);
+        entry.set_file_type(FileType::Directory);
+        entry.set_perm(0o755);
+        entry.set_nlink(2);
+        entry.set_size(0);
+        entry
+    }
+
+    /// Create a symbolic-link entry targeting `target` with mode `0o777`.
+    pub fn new_symlink(
+        path: impl AsRef<std::path::Path>,
+        target: impl AsRef<std::path::Path>,
+    ) -> Self {
+        let mut entry = Self::new();
+        entry.set_path(path);
+        entry.set_file_type(FileType::Symlink);
+        entry.set_perm(0o777);
+        entry.set_nlink(1);
+        entry.set_symlink_os(target.as_ref().as_os_str());
+        entry
+    }
+
+    /// Create a hard-link entry targeting `target`.
+    pub fn new_hardlink(
+        path: impl AsRef<std::path::Path>,
+        target: impl AsRef<std::path::Path>,
+    ) -> Self {
+        let mut entry = Self::new();
+        entry.set_path(path);
+        entry.set_file_type(FileType::Regular);
+        entry.set_perm(0o644);
+        entry.set_hardlink_os(target.as_ref().as_os_str());
+        entry
+    }
+
+    /// Return the entry pathname as a [`PathBuf`], if set.
+    #[inline]
+    pub fn path(&self) -> Option<PathBuf> {
+        self.pathname_path()
+    }
+
+    /// Set the entry pathname from any [`std::path::Path`]-like value.
+    #[inline]
+    pub fn set_path(&mut self, path: impl AsRef<std::path::Path>) {
+        self.set_pathname_os(path.as_ref().as_os_str());
+    }
+
+    /// Set the entry file type using the typed [`FileType`] enum.
+    #[inline]
+    pub fn set_file_type(&mut self, file_type: FileType) {
+        self.set_filetype(file_type.to_mode());
+    }
+
+    /// Return the entry size as `u64` if set and non-negative.
+    #[inline]
+    pub fn size_u64(&self) -> Option<u64> {
+        let sz = self.size();
+        if self.size_is_set() && sz >= 0 {
+            Some(sz as u64)
+        } else {
+            None
+        }
+    }
+
+    /// Set the logical entry size from a `u64` (saturating at `i64::MAX`).
+    #[inline]
+    pub fn set_size_u64(&mut self, size: u64) {
+        self.set_size(i64::try_from(size).unwrap_or(i64::MAX));
+    }
+
+    /// Return the modification time as a [`std::time::SystemTime`], if set.
+    pub fn mtime_system_time(&self) -> Option<std::time::SystemTime> {
+        if !self.mtime_is_set() {
+            return None;
+        }
+        let secs = self.mtime();
+        let nsecs = self.mtime_nsec();
+        if secs >= 0 {
+            std::time::UNIX_EPOCH.checked_add(std::time::Duration::new(secs as u64, nsecs))
+        } else {
+            let abs_secs = secs.unsigned_abs();
+            let base = std::time::UNIX_EPOCH.checked_sub(std::time::Duration::new(abs_secs, 0))?;
+            base.checked_add(std::time::Duration::new(0, nsecs))
+        }
+    }
+
+    /// Set the modification time from a [`std::time::SystemTime`].
+    pub fn set_mtime_system_time(&mut self, time: std::time::SystemTime) {
+        let (secs, nsecs) = crate::entry::stat::system_time_to_unix(time);
+        self.set_mtime(secs, i64::from(nsecs));
+    }
+
+    /// Builder-style setter for the entry pathname.
+    #[must_use]
+    pub fn with_path(mut self, path: impl AsRef<std::path::Path>) -> Self {
+        self.set_path(path);
+        self
+    }
+
+    /// Builder-style setter for the entry [`FileType`].
+    #[must_use]
+    pub fn with_file_type(mut self, file_type: FileType) -> Self {
+        self.set_file_type(file_type);
+        self
+    }
+
+    /// Builder-style setter for permission bits (e.g. `0o644` or `0o755`).
+    #[must_use]
+    pub fn with_perm(mut self, perm: u32) -> Self {
+        self.set_perm(perm);
+        self
+    }
+
+    /// Builder-style setter for logical byte size.
+    #[must_use]
+    pub fn with_size(mut self, size: u64) -> Self {
+        self.set_size_u64(size);
+        self
+    }
+
+    /// Builder-style setter for modification time.
+    #[must_use]
+    pub fn with_mtime(mut self, time: std::time::SystemTime) -> Self {
+        self.set_mtime_system_time(time);
+        self
+    }
+
+    /// Builder-style setter for owner UID.
+    #[must_use]
+    pub fn with_uid(mut self, uid: i64) -> Self {
+        self.set_uid(uid);
+        self
+    }
+
+    /// Builder-style setter for owner GID.
+    #[must_use]
+    pub fn with_gid(mut self, gid: i64) -> Self {
+        self.set_gid(gid);
+        self
+    }
+
+    /// Builder-style setter for owner username.
+    #[must_use]
+    pub fn with_uname(mut self, uname: impl AsRef<str>) -> Self {
+        self.set_uname(uname.as_ref());
+        self
+    }
+
+    /// Builder-style setter for owner group name.
+    #[must_use]
+    pub fn with_gname(mut self, gname: impl AsRef<str>) -> Self {
+        self.set_gname(gname.as_ref());
+        self
+    }
 }
 
 /// Non-mutating helper extracting `&str` from an [`ArchiveMString`] if already UTF-8

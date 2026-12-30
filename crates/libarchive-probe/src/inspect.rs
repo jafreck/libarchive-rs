@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::hash::{to_hex_lower, Sha256Hasher};
-use libarchive_rs::{
+use libarchive_rs::compat::{
     ArchiveEntry, ArchiveReader, ArchiveReaderExt, ArchiveStatus, DataBlock, OpenOptions,
     ARCHIVE_ENTRY_ACL_TYPE_ACCESS, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT,
 };
@@ -638,7 +638,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::hash::sha256;
-    use libarchive_rs::{
+    use libarchive_rs::compat::{
         write_add_filter_by_name, write_set_format_by_name, ArchiveWriter, AE_IFDIR, AE_IFLNK,
         AE_IFREG,
     };
