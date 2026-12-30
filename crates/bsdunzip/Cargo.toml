@@ -2,7 +2,9 @@
 name = "bsdunzip"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "bsdunzip CLI frontend routed through libarchive and libarchive-fe."
 
 [dependencies]

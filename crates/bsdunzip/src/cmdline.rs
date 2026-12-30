@@ -578,7 +578,7 @@ impl BsdUnzipOptions {
         self.exclude.push(pattern);
     }
 
-    /// Run a single `getopts()` pass over `slice` (where `slice[0]` is argv[0]).
+    /// Run a single `getopts()` pass over `slice` (where `slice[0]` is `argv[0]`).
     fn parse_options_pass<W: Write>(
         &mut self,
         slice: &[OsString],

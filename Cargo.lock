@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "bsdcat"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive",
  "libarchive-fe",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "bsdcpio"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive",
  "libarchive-fe",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "bsdtar"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive",
  "libarchive-fe",
@@ -88,21 +88,11 @@ dependencies = [
 
 [[package]]
 name = "bsdunzip"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive",
  "libarchive-fe",
  "rustix",
-]
-
-[[package]]
-name = "bzip2-rs"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "beeb59e7e4c811ab37cc73680c798c7a5da77fc9989c62b09138e31ee740f735"
-dependencies = [
- "crc32fast",
- "tinyvec",
 ]
 
 [[package]]
@@ -234,16 +224,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "filetime"
-version = "0.2.30"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
-dependencies = [
- "cfg-if",
- "libc",
-]
-
-[[package]]
 name = "flate2"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -293,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-disk",
@@ -312,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-core"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "encoding_rs",
  "rustix",
@@ -320,7 +300,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-crypto"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "aes",
  "blake2",
@@ -341,9 +321,8 @@ dependencies = [
 
 [[package]]
 name = "libarchive-disk"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
- "filetime",
  "libarchive-core",
  "libarchive-entry",
  "rustix",
@@ -353,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-engine"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-disk",
@@ -364,14 +343,14 @@ dependencies = [
 
 [[package]]
 name = "libarchive-entry"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
 ]
 
 [[package]]
 name = "libarchive-fe"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "rustix",
  "zeroize",
@@ -379,10 +358,9 @@ dependencies = [
 
 [[package]]
 name = "libarchive-filters"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "base64",
- "bzip2-rs",
  "crabz2",
  "flate2",
  "libarchive-core",
@@ -394,7 +372,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-7zip"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-crypto",
@@ -406,7 +384,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-cpio-ar"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-engine",
@@ -415,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-iso9660"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-engine",
@@ -426,7 +404,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-legacy"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-crypto",
@@ -438,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-mtree-xar"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-crypto",
@@ -450,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-tar"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-engine",
@@ -459,7 +437,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-format-zip"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-crypto",
@@ -473,7 +451,7 @@ dependencies = [
 
 [[package]]
 name = "libarchive-match"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "libarchive-core",
  "libarchive-entry",
@@ -481,11 +459,11 @@ dependencies = [
 
 [[package]]
 name = "libarchive-ppmd"
-version = "3.8.12"
+version = "0.1.0"
 
 [[package]]
 name = "libarchive-probe"
-version = "3.8.12"
+version = "0.1.0"
 dependencies = [
  "base64",
  "libarchive",
@@ -685,12 +663,6 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
-
-[[package]]
-name = "tinyvec"
-version = "1.13.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "twox-hash"

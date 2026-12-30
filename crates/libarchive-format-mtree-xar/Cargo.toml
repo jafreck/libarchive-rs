@@ -2,7 +2,9 @@
 name = "libarchive-format-mtree-xar"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Mtree v1/v2 and XAR v1 ReadFormat and WriteFormat implementations."
 
 [dependencies]
