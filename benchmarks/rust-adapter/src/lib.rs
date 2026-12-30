@@ -1,14 +1,14 @@
 //! Thin C-ABI adapter exposing `libarchive-rs` to the unified `libarchive-bench` harness.
 //!
 //! All `unsafe` code is strictly isolated to this external adapter crate's FFI boundary;
-//! the 22-crate `libarchive-rs` workspace remains 100% `#![forbid(unsafe_code)]`.
+//! the `libarchive-rs` workspace remains 100% `#![forbid(unsafe_code)]`.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 use std::slice;
 use std::sync::OnceLock;
 
-use libarchive::{
+use libarchive_rs::{
     archive_version_details, archive_version_string, write_set_format_by_name, ArchiveEntry,
     ArchiveMatch, ArchiveReadDisk, ArchiveReader, ArchiveReaderExt, ArchiveStatus,
     ArchiveWriteDisk, ArchiveWriter, ExtractFlags, FilterCode, FormatCode, LinkResolver,

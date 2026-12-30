@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-use libarchive::{
+use libarchive_rs::{
     ArchiveEntry, ArchiveMatch, ArchiveReader, ArchiveReaderExt, ArchiveStatus, MatchFlags,
 };
 
@@ -272,7 +272,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use libarchive::{write_set_format_by_name, ArchiveWriter, AE_IFREG};
+    use libarchive_rs::{write_set_format_by_name, ArchiveWriter, AE_IFREG};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

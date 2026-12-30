@@ -10,8 +10,8 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-use libarchive::{ArchiveEntry, ArchiveReadDisk, ArchiveStatus, SymlinkMode};
-use libarchive_crypto::to_hex_lower;
+use crate::hash::to_hex_lower;
+use libarchive_rs::{ArchiveEntry, ArchiveReadDisk, ArchiveStatus, SymlinkMode};
 
 use crate::json::JsonWriter;
 use crate::{split_flag_value, ProbeError};

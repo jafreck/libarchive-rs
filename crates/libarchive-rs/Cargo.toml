@@ -1,0 +1,88 @@
+[package]
+name = "libarchive-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+readme = "../../README.md"
+description = "100% safe-Rust streaming archive library compatible with libarchive 3.8.12."
+
+[features]
+default = ["all"]
+all = [
+    "tar",
+    "cpio-ar",
+    "zip",
+    "seven-zip",
+    "iso9660",
+    "mtree",
+    "xar",
+    "legacy",
+]
+tar = []
+cpio-ar = []
+zip = ["crypto", "ppmd"]
+seven-zip = ["crypto", "ppmd"]
+iso9660 = []
+mtree = ["crypto"]
+xar = ["dep:quick-xml", "crypto"]
+legacy = ["crypto", "ppmd"]
+crypto = [
+    "dep:aes",
+    "dep:blake2",
+    "dep:cipher",
+    "dep:ctr",
+    "dep:digest",
+    "dep:getrandom",
+    "dep:hmac",
+    "dep:md-5",
+    "dep:pbkdf2",
+    "dep:ripemd",
+    "dep:sha1",
+    "dep:sha2",
+    "dep:zeroize",
+]
+ppmd = []
+
+[dependencies]
+# Safe-API POSIX crates
+rustix = { workspace = true, features = ["fs", "process", "stdio", "time"] }
+uzers = { workspace = true }
+xattr = { workspace = true }
+
+# Always-on pure-Rust core & filter crates
+base64 = { workspace = true }
+crabz2 = { workspace = true }
+crc32fast = { workspace = true }
+encoding_rs = { workspace = true }
+flate2 = { workspace = true }
+lz4_flex = { workspace = true }
+lzma-rust2 = { workspace = true }
+ruzstd = { workspace = true }
+twox-hash = { workspace = true }
+
+# Optional format/crypto crates
+aes = { workspace = true, optional = true }
+blake2 = { workspace = true, optional = true }
+cipher = { workspace = true, optional = true }
+ctr = { workspace = true, optional = true }
+digest = { workspace = true, optional = true }
+getrandom = { workspace = true, optional = true }
+hmac = { workspace = true, optional = true }
+md-5 = { workspace = true, optional = true }
+pbkdf2 = { workspace = true, optional = true }
+quick-xml = { workspace = true, optional = true }
+ripemd = { workspace = true, optional = true }
+sha1 = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
+
+[package.metadata.docs.rs]
+all-features = true
+targets = ["x86_64-unknown-linux-gnu", "aarch64-apple-darwin"]
+
+[lints]
+workspace = true
