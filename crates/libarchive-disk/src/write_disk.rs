@@ -341,6 +341,21 @@ enum TargetLocation {
     RootDir(OwnedFd),
 }
 
+/// Path identity of a cached parent directory descriptor.
+#[derive(Debug, Clone)]
+struct ParentDirMeta {
+    is_absolute: bool,
+    secure_symlinks: bool,
+    components: Vec<Vec<u8>>,
+}
+
+/// Cached open parent directory descriptor reused across consecutive sibling
+/// (or descendant) entries without re-walking intermediate components.
+struct CachedParentDir {
+    meta: ParentDirMeta,
+    fd: OwnedFd,
+}
+
 // ---------------------------------------------------------------------------
 // ArchiveWriteDisk
 // ---------------------------------------------------------------------------
@@ -368,6 +383,11 @@ pub struct ArchiveWriteDisk {
     // Deferred fixups keyed by canonical path for O(1) coalescing.
     fixups: Vec<FixupEntry>,
     fixup_index: HashMap<Vec<u8>, usize>,
+
+    // Reusable parent directory descriptor cache (invalidated on any symlink,
+    // unlink, rmdir, root change, error, or close).
+    cached_parent: Option<CachedParentDir>,
+    active_parent_meta: Option<ParentDirMeta>,
 
     // Per-entry active extraction state.
     entry: Option<ArchiveEntry>,
@@ -430,6 +450,8 @@ impl ArchiveWriteDisk {
             skip_file: None,
             fixups: Vec::new(),
             fixup_index: HashMap::new(),
+            cached_parent: None,
+            active_parent_meta: None,
             entry: None,
             cleaned_path: None,
             target: None,
@@ -495,6 +517,8 @@ impl ArchiveWriteDisk {
         })?;
         self.root_dir = Some(fd);
         self.root_dir_path = Some(path.to_path_buf());
+        self.cached_parent = None;
+        self.active_parent_meta = None;
         Ok(())
     }
 
@@ -932,6 +956,11 @@ impl ArchiveWriteDisk {
             }
         }
 
+        if worst_err.is_none() {
+            self.recycle_active_parent();
+        } else {
+            self.invalidate_parent_cache();
+        }
         self.reset_active_entry();
         self.base.set_state(ArchiveState::HEADER);
 
@@ -985,6 +1014,7 @@ impl ArchiveWriteDisk {
             }
         }
 
+        self.invalidate_parent_cache();
         self.base.set_state(ArchiveState::CLOSED);
 
         if let Some(err) = worst_err {
@@ -998,10 +1028,34 @@ impl ArchiveWriteDisk {
     // Internal helpers: state reset & error cleanup
     // -----------------------------------------------------------------------
 
+    #[inline]
+    fn invalidate_parent_cache(&mut self) {
+        self.cached_parent = None;
+        self.active_parent_meta = None;
+    }
+
+    /// Return the active entry's `parent_fd` into `self.cached_parent` for reuse
+    /// by subsequent sibling/descendant entries when safe to do so.
+    fn recycle_active_parent(&mut self) {
+        if self.is_entry_symlink() {
+            self.invalidate_parent_cache();
+            return;
+        }
+        if let Some(meta) = self.active_parent_meta.take() {
+            if let Some(TargetLocation::Child { parent_fd, .. }) = self.target.take() {
+                self.cached_parent = Some(CachedParentDir {
+                    meta,
+                    fd: parent_fd,
+                });
+            }
+        }
+    }
+
     fn reset_active_entry(&mut self) {
         self.entry = None;
         self.cleaned_path = None;
         self.target = None;
+        self.active_parent_meta = None;
         self.tmp_name = None;
         self.fd = None;
         self.cached_stat = None;
@@ -1017,6 +1071,7 @@ impl ArchiveWriteDisk {
     }
 
     fn cleanup_failed_entry(&mut self) {
+        self.invalidate_parent_cache();
         self.fd = None;
         if let Some(tmp_name) = self.tmp_name.take() {
             if let Some(TargetLocation::Child { ref parent_fd, .. }) = self.target {
@@ -1060,6 +1115,77 @@ impl ArchiveWriteDisk {
         }
     }
 
+    /// Resolve `path` to its parent directory descriptor + leaf component,
+    /// reusing `self.cached_parent` on exact or prefix matches when TOCTOU-safe.
+    fn resolve_target_cached(
+        &mut self,
+        path: &CleanedPath,
+        create_missing: bool,
+        enforce_secure_symlinks: bool,
+    ) -> ArchiveResult<TargetLocation> {
+        if path.is_root_only() {
+            return self.resolve_target(path, create_missing, enforce_secure_symlinks);
+        }
+
+        let parent_count = path.components.len() - 1;
+        let parent_slice = &path.components[..parent_count];
+        let cacheable = !parent_slice.iter().any(|c| c.as_slice() == b"..");
+
+        if cacheable {
+            if let Some(cached) = self.cached_parent.take() {
+                if cached.meta.is_absolute == path.is_absolute
+                    && (cached.meta.secure_symlinks || !enforce_secure_symlinks)
+                {
+                    if cached.meta.components.as_slice() == parent_slice {
+                        // Exact parent match: zero `openat` / `close` syscalls!
+                        self.active_parent_meta = Some(cached.meta);
+                        return Ok(TargetLocation::Child {
+                            parent_fd: cached.fd,
+                            leaf: path.components[parent_count].clone(),
+                        });
+                    }
+                    let c_len = cached.meta.components.len();
+                    if c_len < parent_count
+                        && cached.meta.components.as_slice() == &parent_slice[..c_len]
+                    {
+                        // Strict prefix match: descend only the remaining components.
+                        let dir_fd = self.walk_parent_components(
+                            cached.fd,
+                            path,
+                            c_len,
+                            parent_count,
+                            create_missing,
+                            enforce_secure_symlinks,
+                        )?;
+                        let mut comps = cached.meta.components;
+                        comps.extend_from_slice(&parent_slice[c_len..]);
+                        self.active_parent_meta = Some(ParentDirMeta {
+                            is_absolute: path.is_absolute,
+                            secure_symlinks: enforce_secure_symlinks,
+                            components: comps,
+                        });
+                        return Ok(TargetLocation::Child {
+                            parent_fd: dir_fd,
+                            leaf: path.components[parent_count].clone(),
+                        });
+                    }
+                }
+            }
+        } else {
+            self.cached_parent = None;
+        }
+
+        let target = self.resolve_target(path, create_missing, enforce_secure_symlinks)?;
+        if cacheable && matches!(target, TargetLocation::Child { .. }) {
+            self.active_parent_meta = Some(ParentDirMeta {
+                is_absolute: path.is_absolute,
+                secure_symlinks: enforce_secure_symlinks,
+                components: parent_slice.to_vec(),
+            });
+        }
+        Ok(target)
+    }
+
     /// Resolve `path` to its parent directory descriptor + leaf component.
     ///
     /// When `create_missing` is `true`, missing intermediate directories are
@@ -1076,7 +1202,7 @@ impl ArchiveWriteDisk {
         create_missing: bool,
         enforce_secure_symlinks: bool,
     ) -> ArchiveResult<TargetLocation> {
-        let mut cur_dir = self.open_start_dir(path.is_absolute).map_err(|e| {
+        let cur_dir = self.open_start_dir(path.is_absolute).map_err(|e| {
             ArchiveError::fatal(
                 e.raw_os_error(),
                 format!(
@@ -1091,7 +1217,28 @@ impl ArchiveWriteDisk {
         }
 
         let parent_count = path.components.len() - 1;
-        for i in 0..parent_count {
+        let parent_fd = self.walk_parent_components(
+            cur_dir,
+            path,
+            0,
+            parent_count,
+            create_missing,
+            enforce_secure_symlinks,
+        )?;
+        let leaf = path.components[parent_count].clone();
+        Ok(TargetLocation::Child { parent_fd, leaf })
+    }
+
+    fn walk_parent_components(
+        &mut self,
+        mut cur_dir: OwnedFd,
+        path: &CleanedPath,
+        start_idx: usize,
+        parent_count: usize,
+        create_missing: bool,
+        enforce_secure_symlinks: bool,
+    ) -> ArchiveResult<OwnedFd> {
+        for i in start_idx..parent_count {
             let comp = &path.components[i];
             let comp_os = OsStr::from_bytes(comp);
 
@@ -1274,11 +1421,7 @@ impl ArchiveWriteDisk {
             }
         }
 
-        let leaf = path.components[parent_count].clone();
-        Ok(TargetLocation::Child {
-            parent_fd: cur_dir,
-            leaf,
-        })
+        Ok(cur_dir)
     }
 
     /// Create a single implicitly-needed parent directory inside `parent_fd`,
@@ -1407,8 +1550,9 @@ impl ArchiveWriteDisk {
         let enforce_symlinks = self.flags.contains(ExtractFlags::SECURE_SYMLINKS);
         let auto_dir = !self.flags.contains(ExtractFlags::NO_AUTODIR);
 
-        // First resolve the parent directory (creating missing parents if auto_dir).
-        let target = self.resolve_target(&cleaned, auto_dir, enforce_symlinks)?;
+        // First resolve the parent directory (reusing cached dirfd when safe,
+        // creating missing parents if auto_dir).
+        let target = self.resolve_target_cached(&cleaned, auto_dir, enforce_symlinks)?;
 
         // Handle "." or "/" directory entries directly.
         if let TargetLocation::RootDir(dir_fd) = target {
@@ -1447,50 +1591,9 @@ impl ArchiveWriteDisk {
 
         self.target = Some(target);
 
-        // SECURE_SYMLINKS check on the leaf component itself:
-        // Never follow an existing symlink at the leaf!
-        if enforce_symlinks {
-            if let Some(TargetLocation::Child {
-                ref parent_fd,
-                ref leaf,
-            }) = self.target
-            {
-                let leaf_os = OsStr::from_bytes(leaf);
-                if let Ok(st) = statat(parent_fd, leaf_os, AtFlags::SYMLINK_NOFOLLOW) {
-                    if RustixFileType::from_raw_mode(st.st_mode) == RustixFileType::Symlink {
-                        if self.flags.contains(ExtractFlags::NO_OVERWRITE) {
-                            self.todo = TodoFlags::EMPTY;
-                            self.deferred = TodoFlags::EMPTY;
-                            self.entry_skipped = true;
-                            return Ok(());
-                        }
-                        if self.flags.contains(ExtractFlags::NO_OVERWRITE_NEWER) {
-                            if let Some(ref entry) = self.entry {
-                                if !is_disk_older(&st, entry) {
-                                    self.todo = TodoFlags::EMPTY;
-                                    self.deferred = TodoFlags::EMPTY;
-                                    self.entry_skipped = true;
-                                    return Ok(());
-                                }
-                            }
-                        }
-                        unlinkat(parent_fd, leaf_os, AtFlags::empty()).map_err(|e| {
-                            ArchiveError::failed(
-                                e.raw_os_error(),
-                                format!(
-                                    "Could not remove symlink {}: {e}",
-                                    cleaned.display_lossy()
-                                ),
-                            )
-                        })?;
-                        self.cached_stat = None;
-                    }
-                }
-            }
-        }
-
         // ARCHIVE_EXTRACT_UNLINK: unlink existing non-directory before creating.
         if self.flags.contains(ExtractFlags::UNLINK) && !self.is_entry_dir() {
+            self.active_parent_meta = None;
             if let Some(TargetLocation::Child {
                 ref parent_fd,
                 ref leaf,
@@ -1546,6 +1649,7 @@ impl ArchiveWriteDisk {
 
         // Handle existing object collisions (EISDIR / EEXIST).
         if create_err == Some(Errno::ISDIR) {
+            self.active_parent_meta = None;
             if let Some(TargetLocation::Child {
                 ref parent_fd,
                 ref leaf,
@@ -1565,6 +1669,7 @@ impl ArchiveWriteDisk {
                 Err(CreateError::Os(errno)) => Some(errno),
             };
         } else if create_err == Some(Errno::EXIST) {
+            self.active_parent_meta = None;
             let existing = self.stat_existing_for_collision()?;
             let existing_ft = RustixFileType::from_raw_mode(existing.st_mode);
             let existing_is_dir = existing_ft == RustixFileType::Directory;
@@ -1943,9 +2048,10 @@ impl ArchiveWriteDisk {
             }
         }
 
-        // If `mode` (masked by process umask) already matches `final_mode` and
-        // we didn't force permissions, we can skip a redundant `fchmod`/`chmodat`.
-        if (mode & !self.user_umask) == final_mode && !self.todo.has(TodoFlags::MODE_FORCE) {
+        // If the newly-created inode's mode (masked by process umask) already
+        // equals `final_mode` and ownership will not change (which could clear
+        // bits), skip the redundant `fchmod`/`chmodat` syscall.
+        if (mode & !self.user_umask) == final_mode && !self.todo.has(TodoFlags::OWNER) {
             self.todo.remove(TodoFlags::MODE);
         }
         Ok(())
