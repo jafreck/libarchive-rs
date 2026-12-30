@@ -3434,6 +3434,9 @@ impl ReadFormat for SevenZipReader {
                     ReadDataStatus::Data { len, .. } => {
                         symname.extend_from_slice(&chunk[..len]);
                     }
+                    ReadDataStatus::StreamSlice { len, .. } => {
+                        symname.extend_from_slice(&ctx.last_slice()[..len]);
+                    }
                     ReadDataStatus::Warn { len, .. } => {
                         symname.extend_from_slice(&chunk[..len]);
                         ret = ArchiveStatus::Warn;

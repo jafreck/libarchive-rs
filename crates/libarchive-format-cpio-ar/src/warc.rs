@@ -562,9 +562,8 @@ impl ReadFormat for WarcReadFormat {
         let to_read = usize::try_from(rem)
             .unwrap_or(usize::MAX)
             .min(WARC_STREAM_CHUNK_SIZE);
-        buf.resize(to_read, 0);
 
-        let n = ctx.read_into(&mut buf[..to_read])?;
+        let n = ctx.take_slice(to_read)?;
         if n == 0 {
             buf.clear();
             return Err(ArchiveError::fatal(
@@ -573,7 +572,6 @@ impl ReadFormat for WarcReadFormat {
             ));
         }
 
-        buf.truncate(n);
         let offset = self.cntoff;
         let n_i64 = i64::try_from(n).map_err(|_| {
             ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "WARC record offset overflow")
@@ -582,7 +580,7 @@ impl ReadFormat for WarcReadFormat {
             ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "WARC record offset overflow")
         })?;
 
-        Ok(ReadDataStatus::Data { offset, len: n })
+        Ok(ReadDataStatus::StreamSlice { offset, len: n })
     }
 
     fn read_data_skip(&mut self, ctx: &mut ReadContext<'_>) -> ArchiveResult<ArchiveStatus> {

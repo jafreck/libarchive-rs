@@ -193,6 +193,19 @@ pub trait ReadSource {
     fn close(&mut self) -> ArchiveResult<()> {
         Ok(())
     }
+
+    /// Optional zero-copy view of the remaining contiguous in-memory bytes
+    /// starting at the current cursor (e.g., [`crate::none::SliceReadSource`]).
+    fn as_remaining_slice(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Optional zero-copy view of `[start..start + len]` within an in-memory
+    /// source, used after advancing the cursor in [`crate::chain::FilterNode::take_slice`].
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        let _ = (start, len);
+        None
+    }
 }
 
 /// Streaming read interface supporting bounded lookahead, consumption,
@@ -301,6 +314,19 @@ pub trait ReadFilter {
     /// Release resources and finalize stream verification (e.g., trailers/CRCs).
     fn close(&mut self) -> ArchiveResult<()> {
         Ok(())
+    }
+
+    /// Optional zero-copy view of the remaining contiguous in-memory bytes
+    /// starting at the current cursor.
+    fn as_remaining_slice(&self) -> Option<&[u8]> {
+        None
+    }
+
+    /// Optional zero-copy view of `[start..start + len]` within an in-memory
+    /// source.
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        let _ = (start, len);
+        None
     }
 }
 

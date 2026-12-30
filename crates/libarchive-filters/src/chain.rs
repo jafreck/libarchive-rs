@@ -153,6 +153,20 @@ impl FilterLayerInfo {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum LastSlice {
+    #[default]
+    Empty,
+    Buf {
+        start: usize,
+        len: usize,
+    },
+    Source {
+        start: usize,
+        len: usize,
+    },
+}
+
 /// Buffered streaming wrapper around a single [`ReadFilter`], providing bounded
 /// lookahead (`peek`), strict `consume`, `skip`, `seek`, and [`std::io::Read`].
 pub struct FilterNode<'a> {
@@ -160,6 +174,7 @@ pub struct FilterNode<'a> {
     buf: Vec<u8>,
     head: usize,
     tail: usize,
+    last_slice: LastSlice,
     position: u64,
     position_counter: Arc<AtomicU64>,
     bytes_produced: u64,
@@ -189,6 +204,7 @@ impl<'a> FilterNode<'a> {
             buf: Vec::new(),
             head: 0,
             tail: 0,
+            last_slice: LastSlice::Empty,
             position: 0,
             position_counter,
             bytes_produced: 0,
@@ -304,6 +320,8 @@ impl<'a> FilterNode<'a> {
 
     /// Pull one chunk from `self.filter` into `self.buf[self.tail..]`.
     fn fill_once(&mut self, target_avail: usize) -> ArchiveResult<usize> {
+        self.last_slice = LastSlice::Empty;
+        self.maybe_reset_or_shrink_buffer();
         let avail = self.tail - self.head;
         let needed = target_avail.saturating_sub(avail);
         let pull_size = needed.max(self.read_chunk_size);
@@ -364,6 +382,7 @@ impl<'a> FilterNode<'a> {
                 "Filter is in fatal state",
             ));
         }
+        self.last_slice = LastSlice::Empty;
         if request == 0 {
             return Ok(0);
         }
@@ -390,6 +409,7 @@ impl<'a> FilterNode<'a> {
 
         // 2. Use optimized filter skip if supported.
         if self.filter.can_skip() {
+            let is_zero_copy_slice = self.filter.as_remaining_slice().is_some();
             while request > 0 {
                 let got = self.filter.skip(request)?;
                 if got > request {
@@ -407,6 +427,11 @@ impl<'a> FilterNode<'a> {
                     ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
                 })?;
                 self.set_position(new_pos);
+                if is_zero_copy_slice && new_pos > self.bytes_produced {
+                    self.bytes_produced = new_pos;
+                    self.bytes_produced_counter
+                        .store(self.bytes_produced, Ordering::Relaxed);
+                }
                 total_skipped += got;
                 request -= got;
             }
@@ -467,6 +492,90 @@ impl<'a> FilterNode<'a> {
 
         Ok(total_skipped)
     }
+    /// Advance by up to `max_len` bytes without copying them into a caller
+    /// buffer; retrieve the taken bytes via [`Self::last_slice`].
+    ///
+    /// Returns `Ok(0)` at EOF. The slice returned by [`Self::last_slice`] stays
+    /// valid until the next mutating call on this node.
+    pub fn take_slice(&mut self, max_len: usize) -> ArchiveResult<usize> {
+        if self.fatal {
+            return Err(ArchiveError::fatal(
+                ARCHIVE_ERRNO_MISC,
+                "Filter is in fatal state",
+            ));
+        }
+        self.last_slice = LastSlice::Empty;
+        if max_len == 0 {
+            return Ok(0);
+        }
+
+        // Zero-copy fast path for contiguous in-memory sources (SliceReadSource).
+        if self.head == self.tail && self.guard.is_none() {
+            if let Some(rem) = self.filter.as_remaining_slice() {
+                let rem_len = rem.len();
+                if rem_len == 0 {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                let want = rem_len.min(max_len);
+                let start = self.position as usize;
+                let skipped = self.filter.skip(want as u64)? as usize;
+                if skipped == 0 {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                let new_pos = self.position.checked_add(skipped as u64).ok_or_else(|| {
+                    self.fatal = true;
+                    ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
+                })?;
+                self.set_position(new_pos);
+                if new_pos > self.bytes_produced {
+                    self.bytes_produced = new_pos;
+                    self.bytes_produced_counter
+                        .store(self.bytes_produced, Ordering::Relaxed);
+                }
+                self.last_slice = LastSlice::Source {
+                    start,
+                    len: skipped,
+                };
+                return Ok(skipped);
+            }
+        }
+
+        // Buffered zero-extra-copy path (works for streaming & compressed layers).
+        if self.head == self.tail {
+            self.maybe_reset_or_shrink_buffer();
+            if self.eof {
+                return Ok(0);
+            }
+            let n = self.fill_once(1)?;
+            if n == 0 {
+                return Ok(0);
+            }
+        }
+
+        let avail = self.tail - self.head;
+        let take = avail.min(max_len);
+        let start = self.head;
+        self.head += take;
+        let new_pos = self.position.checked_add(take as u64).ok_or_else(|| {
+            self.fatal = true;
+            ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
+        })?;
+        self.set_position(new_pos);
+        self.last_slice = LastSlice::Buf { start, len: take };
+        Ok(take)
+    }
+
+    /// Borrow the byte slice produced by the most recent [`Self::take_slice`] call.
+    #[inline]
+    pub fn last_slice(&self) -> &[u8] {
+        match self.last_slice {
+            LastSlice::Empty => &[],
+            LastSlice::Buf { start, len } => &self.buf[start..start + len],
+            LastSlice::Source { start, len } => self.filter.slice_at(start, len).unwrap_or(&[]),
+        }
+    }
 }
 
 impl ReadStream for FilterNode<'_> {
@@ -486,6 +595,26 @@ impl ReadStream for FilterNode<'_> {
                     self.max_peek_bytes
                 ),
             ));
+        }
+
+        if self.head == self.tail && self.guard.is_none() {
+            if let Some(rem_len) = self.filter.as_remaining_slice().map(<[u8]>::len) {
+                if rem_len == 0 {
+                    self.eof = true;
+                } else {
+                    let exposed = self
+                        .position
+                        .saturating_add(rem_len.min(min.max(self.read_chunk_size)) as u64);
+                    if exposed > self.bytes_produced {
+                        self.bytes_produced = exposed;
+                        self.bytes_produced_counter
+                            .store(self.bytes_produced, Ordering::Relaxed);
+                    }
+                }
+                let rem = self.filter.as_remaining_slice().unwrap_or(&[]);
+                let cap = min.max(self.read_chunk_size).min(self.max_peek_bytes);
+                return Ok(&rem[..rem.len().min(cap)]);
+            }
         }
 
         let target = if min == 0 { 1 } else { min };
@@ -524,6 +653,7 @@ impl ReadStream for FilterNode<'_> {
                 "Filter is in fatal state",
             ));
         }
+        self.last_slice = LastSlice::Empty;
         if dst.is_empty() {
             return Ok(0);
         }
@@ -587,6 +717,7 @@ impl ReadStream for FilterNode<'_> {
                 "Cannot seek closed or fatal filter",
             ));
         }
+        self.last_slice = LastSlice::Empty;
         if !self.filter.can_seek() {
             return Err(ArchiveError::failed(
                 ARCHIVE_ERRNO_MISC,
@@ -1230,6 +1361,19 @@ impl<'a> FilterChain<'a> {
     /// Close the filter chain.
     pub fn close(&mut self) -> ArchiveResult<()> {
         self.head.close()
+    }
+
+    /// Advance the top filter by up to `max_len` bytes without copying into a
+    /// caller buffer; borrow the resulting bytes via [`Self::last_slice`].
+    #[inline]
+    pub fn take_slice(&mut self, max_len: usize) -> ArchiveResult<usize> {
+        self.head.take_slice(max_len)
+    }
+
+    /// Borrow the slice produced by the most recent [`Self::take_slice`] call.
+    #[inline]
+    pub fn last_slice(&self) -> &[u8] {
+        self.head.last_slice()
     }
 }
 

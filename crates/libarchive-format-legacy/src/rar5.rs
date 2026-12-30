@@ -3281,7 +3281,9 @@ impl Rar5ReadFormat {
                 self.skip_mode -= 1;
 
                 match res {
-                    Ok(ReadDataStatus::Data { .. }) => continue,
+                    Ok(ReadDataStatus::Data { .. } | ReadDataStatus::StreamSlice { .. }) => {
+                        continue
+                    }
                     Ok(ReadDataStatus::Warn { .. }) => return Ok(ArchiveStatus::Warn),
                     Ok(ReadDataStatus::Eof { .. }) => {
                         if self.file.bytes_remaining == 0 && self.cstate.block_parsing_finished {

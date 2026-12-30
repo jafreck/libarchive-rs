@@ -30,9 +30,6 @@ use libarchive_filters::traits::{
 };
 use rustix::io::Errno;
 
-/// Default reusable block buffer capacity for [`ArchiveReader`] (64 KiB).
-const DEFAULT_DATA_BUF_CAP: usize = 64 * 1024;
-
 // ---------------------------------------------------------------------------
 // FilterStream: single-lifetime streaming + filter-metadata abstraction
 // ---------------------------------------------------------------------------
@@ -66,6 +63,13 @@ pub trait FilterStream: ReadStream {
 
     /// Optional header metadata discovered by the topmost filter (e.g., gzip `FNAME`/`MTIME`).
     fn header_metadata(&self) -> Option<FilterHeaderMetadata>;
+
+    /// Advance by up to `max_len` bytes without copying into a caller buffer;
+    /// retrieve the bytes via [`Self::last_slice`].
+    fn take_slice(&mut self, max_len: usize) -> ArchiveResult<usize>;
+
+    /// Borrow the bytes taken by the most recent [`Self::take_slice`] call.
+    fn last_slice(&self) -> &[u8];
 }
 
 impl FilterStream for FilterChain<'_> {
@@ -107,6 +111,16 @@ impl FilterStream for FilterChain<'_> {
     #[inline]
     fn header_metadata(&self) -> Option<FilterHeaderMetadata> {
         FilterChain::header_metadata(self)
+    }
+
+    #[inline]
+    fn take_slice(&mut self, max_len: usize) -> ArchiveResult<usize> {
+        FilterChain::take_slice(self, max_len)
+    }
+
+    #[inline]
+    fn last_slice(&self) -> &[u8] {
+        FilterChain::last_slice(self)
     }
 }
 
@@ -276,6 +290,10 @@ pub enum ReadDataStatus {
     ///
     /// `len` may be `0` when reporting a sparse hole up to `offset`.
     Data { offset: i64, len: usize },
+    /// A zero-copy block of `len` bytes was taken directly from the active
+    /// [`ReadContext`] stream via [`ReadContext::take_slice`] at logical entry
+    /// offset `offset` (`ARCHIVE_OK`).
+    StreamSlice { offset: i64, len: usize },
     /// A block of `len` bytes was written at `offset` with a non-fatal warning
     /// recorded in [`ReadContext`] (`ARCHIVE_WARN`).
     Warn { offset: i64, len: usize },
@@ -489,6 +507,20 @@ impl<'a> ReadContext<'a> {
 
     // -- Convenience stream helpers --
 
+    /// Advance the stream by up to `max_len` bytes without copying into a
+    /// caller buffer; borrow the taken bytes via [`Self::last_slice`] or return
+    /// [`ReadDataStatus::StreamSlice`].
+    #[inline]
+    pub fn take_slice(&mut self, max_len: usize) -> ArchiveResult<usize> {
+        self.stream.take_slice(max_len)
+    }
+
+    /// Borrow the byte slice produced by the most recent [`Self::take_slice`] call.
+    #[inline]
+    pub fn last_slice(&self) -> &[u8] {
+        self.stream.last_slice()
+    }
+
     /// Read exactly `dst.len()` bytes from the stream, returning a fatal
     /// truncated-input error if EOF is reached prematurely.
     pub fn read_exact(&mut self, mut dst: &mut [u8]) -> ArchiveResult<()> {
@@ -659,7 +691,7 @@ pub trait ReadFormat: 'static {
         let mut scratch = Vec::new();
         loop {
             match self.read_data(ctx, &mut scratch)? {
-                ReadDataStatus::Data { .. } => continue,
+                ReadDataStatus::Data { .. } | ReadDataStatus::StreamSlice { .. } => continue,
                 ReadDataStatus::Warn { .. } => return Ok(ArchiveStatus::Warn),
                 ReadDataStatus::Eof { .. } => return Ok(ArchiveStatus::Ok),
             }
@@ -746,6 +778,7 @@ pub struct ArchiveReader<'a> {
 
     // Reusable O(1)-memory block buffer and `read_data()` cursor state.
     pub(crate) data_buf: Vec<u8>,
+    pub(crate) data_block_from_stream: bool,
     pub(crate) data_block_pos: usize,
     pub(crate) data_block_len: usize,
     pub(crate) last_data_end_offset: i64,
@@ -789,6 +822,7 @@ impl<'a> ArchiveReader<'a> {
             extract_disk: None,
             extract_progress: None,
             data_buf: Vec::new(),
+            data_block_from_stream: false,
             data_block_pos: 0,
             data_block_len: 0,
             last_data_end_offset: 0,
@@ -1806,6 +1840,7 @@ impl<'a> ArchiveReader<'a> {
 
     pub(crate) fn reset_read_data_state(&mut self) {
         self.base.reset_read_data();
+        self.data_block_from_stream = false;
         self.data_block_pos = 0;
         self.data_block_len = 0;
         self.last_data_end_offset = 0;
@@ -1820,11 +1855,6 @@ impl<'a> ArchiveReader<'a> {
             ArchiveState::DATA,
             "archive_read_data_block",
         )?;
-
-        if self.data_buf.capacity() < DEFAULT_DATA_BUF_CAP {
-            self.data_buf
-                .reserve(DEFAULT_DATA_BUF_CAP - self.data_buf.len());
-        }
 
         let res = {
             let Some(active) = self.active_format else {
@@ -1881,6 +1911,7 @@ impl<'a> ArchiveReader<'a> {
                     self.base.set_state(ArchiveState::FATAL);
                     return Err(err);
                 }
+                self.data_block_from_stream = false;
                 self.data_block_pos = 0;
                 self.data_block_len = len;
                 let end_off = offset.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
@@ -1889,6 +1920,36 @@ impl<'a> ArchiveReader<'a> {
                 }
                 Ok(DataBlock::Data {
                     data: &self.data_buf[..len],
+                    offset,
+                    status: ArchiveStatus::Ok,
+                })
+            }
+            Ok(ReadDataStatus::StreamSlice { offset, len }) => {
+                let slice_len = self
+                    .filter_chain
+                    .as_ref()
+                    .map_or(0, |c| c.last_slice().len());
+                if len > slice_len {
+                    let err = ArchiveError::programmer(
+                        "Format read_data returned stream slice length exceeding available slice",
+                    );
+                    self.base.record_error(&err);
+                    self.base.set_state(ArchiveState::FATAL);
+                    return Err(err);
+                }
+                self.data_block_from_stream = true;
+                self.data_block_pos = 0;
+                self.data_block_len = len;
+                let end_off = offset.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
+                if end_off > self.last_data_end_offset {
+                    self.last_data_end_offset = end_off;
+                }
+                let data = self
+                    .filter_chain
+                    .as_ref()
+                    .map_or(&[][..], |c| &c.last_slice()[..len]);
+                Ok(DataBlock::Data {
+                    data,
                     offset,
                     status: ArchiveStatus::Ok,
                 })
@@ -1902,6 +1963,7 @@ impl<'a> ArchiveReader<'a> {
                     self.base.set_state(ArchiveState::FATAL);
                     return Err(err);
                 }
+                self.data_block_from_stream = false;
                 self.data_block_pos = 0;
                 self.data_block_len = len;
                 let end_off = offset.saturating_add(i64::try_from(len).unwrap_or(i64::MAX));
@@ -1915,6 +1977,7 @@ impl<'a> ArchiveReader<'a> {
                 })
             }
             Ok(ReadDataStatus::Eof { offset }) => {
+                self.data_block_from_stream = false;
                 self.data_block_pos = 0;
                 self.data_block_len = 0;
                 Ok(DataBlock::Eof { offset })
@@ -1967,7 +2030,14 @@ impl<'a> ArchiveReader<'a> {
                     );
                     return Err(err);
                 }
-                Ok(Some((&self.data_buf[..len], offset)))
+                let bytes = if self.data_block_from_stream {
+                    self.filter_chain
+                        .as_ref()
+                        .map_or(&[][..], |c| &c.last_slice()[..len])
+                } else {
+                    &self.data_buf[..len]
+                };
+                Ok(Some((bytes, offset)))
             }
             DataBlock::Eof { offset } => {
                 self.pending_eof_emitted = true;
@@ -2088,8 +2158,15 @@ impl<'a> ArchiveReader<'a> {
             if space_left > 0 && avail > 0 {
                 let copy_len = avail.min(space_left);
                 let src_end = self.data_block_pos + copy_len;
+                let src = if self.data_block_from_stream {
+                    self.filter_chain
+                        .as_ref()
+                        .map_or(&[][..], FilterChain::last_slice)
+                } else {
+                    &self.data_buf
+                };
                 buf[dest_pos..dest_pos + copy_len]
-                    .copy_from_slice(&self.data_buf[self.data_block_pos..src_end]);
+                    .copy_from_slice(&src[self.data_block_pos..src_end]);
                 dest_pos += copy_len;
                 bytes_read += copy_len;
                 self.data_block_pos = src_end;

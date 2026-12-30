@@ -2708,7 +2708,10 @@ impl ZipCore {
 
             // Scan forward from `trailing_extra + 1` until a potential `PK\x07\x08`.
             let mut scan = trailing_extra + 1;
-            let limit = buff.len().saturating_sub(4);
+            let limit = buff
+                .len()
+                .min(trailing_extra + STREAM_CHUNK_SIZE + 4)
+                .saturating_sub(4);
             while scan < limit {
                 match buff[scan + 3] {
                     b'P' => scan += 3,
@@ -3471,6 +3474,43 @@ impl ZipCore {
         }
 
         let start_offset = self.entry_uncompressed_bytes_read;
+        if self.entry.compression == COMP_STORE
+            && !self.decrypt.is_encrypted()
+            && !self.decrypt.has_hmac()
+            && !self.entry.is_length_at_end()
+            && self.entry_bytes_remaining > 0
+        {
+            let rem = usize::try_from(self.entry_bytes_remaining).unwrap_or(STREAM_CHUNK_SIZE);
+            let want = rem.min(STREAM_CHUNK_SIZE);
+            let n = ctx.take_slice(want)?;
+            if n == 0 {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_FILE_FORMAT,
+                    "Truncated ZIP file data",
+                ));
+            }
+            let n_i64 = n as i64;
+            self.entry_bytes_remaining -= n_i64;
+            self.entry_compressed_bytes_read += n_i64;
+            self.entry_uncompressed_bytes_read += n_i64;
+            if self.entry.size_is_set()
+                && self.entry_uncompressed_bytes_read > self.entry.uncompressed_size
+            {
+                return Err(ArchiveError::failed(
+                    ARCHIVE_ERRNO_MISC,
+                    format!(
+                        "ZIP uncompressed data is larger than the declared entry size (read at least {}, expected {})",
+                        self.entry_uncompressed_bytes_read, self.entry.uncompressed_size
+                    ),
+                ));
+            }
+            self.update_crc(&ctx.last_slice()[..n]);
+            return Ok(ReadDataStatus::StreamSlice {
+                offset: start_offset,
+                len: n,
+            });
+        }
+
         let produced = match self.entry.compression {
             COMP_STORE => self.read_data_none(ctx, buf)?,
             COMP_DEFLATE => self.read_data_deflate(ctx, buf)?,
@@ -4197,7 +4237,7 @@ impl ReadFormat for ZipStreamableReadFormat {
         let mut scratch = Vec::new();
         while !self.core.end_of_entry {
             match self.core.read_data(ctx, &mut scratch)? {
-                ReadDataStatus::Data { .. } => continue,
+                ReadDataStatus::Data { .. } | ReadDataStatus::StreamSlice { .. } => continue,
                 ReadDataStatus::Warn { .. } => return Ok(ArchiveStatus::Warn),
                 ReadDataStatus::Eof { .. } => return Ok(ArchiveStatus::Ok),
             }
@@ -5995,6 +6035,14 @@ mod tests {
 
         fn header_metadata(&self) -> Option<libarchive_filters::traits::FilterHeaderMetadata> {
             self.inner.header_metadata()
+        }
+
+        fn take_slice(&mut self, max_len: usize) -> ArchiveResult<usize> {
+            self.inner.take_slice(max_len)
+        }
+
+        fn last_slice(&self) -> &[u8] {
+            self.inner.last_slice()
         }
     }
 
