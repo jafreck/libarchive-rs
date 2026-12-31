@@ -17,6 +17,6 @@ updates:
       interval: "weekly"
     open-pull-requests-limit: 5
     ignore:
-      # dtolnay/rust-toolchain@1.89 intentionally pins the crate MSRV;
+      # dtolnay/rust-toolchain@1.97 intentionally pins the crate MSRV;
       # Dependabot otherwise tries to bump it to future placeholder branches (e.g. 1.120).
       - dependency-name: "dtolnay/rust-toolchain"
