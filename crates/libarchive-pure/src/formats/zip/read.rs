@@ -47,8 +47,7 @@ use lzma_rust2::{
     lzma_get_memory_usage_by_props, Action as LzmaAction, LzmaStream, Status as LzmaStatus,
     XzStream,
 };
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
+use zstdr::{CodecError, DecodeStatus, Decoder, DecoderOptions, ResetDirective};
 
 use crate::formats::zip::deflate64::Deflate64Decoder;
 
@@ -1169,145 +1168,49 @@ impl ZipBzip2Decoder {
 // ---------------------------------------------------------------------------
 
 struct ZipZstdDecoder {
-    decoder: FrameDecoder,
+    decoder: Decoder,
     in_frame: bool,
-    frame_has_fcs: bool,
-    frame_decoded_bytes: u64,
 }
 
 impl ZipZstdDecoder {
     fn new() -> Self {
-        let mut decoder = FrameDecoder::new();
-        decoder.set_max_window_size(MAX_ZSTD_WINDOW_BYTES);
+        let opts = DecoderOptions {
+            max_window_size: Some(MAX_ZSTD_WINDOW_BYTES as usize),
+            verify_checksum: true,
+            ..DecoderOptions::default()
+        };
+        let decoder = Decoder::new(opts).unwrap_or_else(|_| {
+            Decoder::new(DecoderOptions::default()).expect("default zstdr decoder")
+        });
         Self {
             decoder,
             in_frame: false,
-            frame_has_fcs: false,
-            frame_decoded_bytes: 0,
         }
     }
 
-    fn map_err(err: FrameDecoderError) -> ArchiveError {
-        let is_eof = match &err {
-            FrameDecoderError::ReadFrameHeaderError(
-                ReadFrameHeaderError::MagicNumberReadError(e)
-                | ReadFrameHeaderError::FrameDescriptorReadError(e)
-                | ReadFrameHeaderError::WindowDescriptorReadError(e)
-                | ReadFrameHeaderError::DictionaryIdReadError(e)
-                | ReadFrameHeaderError::FrameContentSizeReadError(e),
-            )
-            | FrameDecoderError::FailedToReadChecksum(e)
-            | FrameDecoderError::FailedToDrainDecodebuffer(e) => {
-                e.kind() == io::ErrorKind::UnexpectedEof
+    fn reset(&mut self) {
+        let _ = self.decoder.reset(ResetDirective::Session);
+        self.in_frame = false;
+    }
+
+    fn map_err(err: CodecError) -> ArchiveError {
+        match err {
+            CodecError::ChecksumMismatch => {
+                ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Zstd frame checksum mismatch")
             }
-            FrameDecoderError::FailedToReadBlockHeader(e) => matches!(
-                e,
-                ruzstd::decoding::errors::BlockHeaderReadError::ReadError(ioe)
-                    if ioe.kind() == io::ErrorKind::UnexpectedEof
-            ),
-            FrameDecoderError::FailedToReadBlockBody(e) => matches!(
-                e,
-                ruzstd::decoding::errors::DecodeBlockContentError::ReadError { source, .. }
-                    if source.kind() == io::ErrorKind::UnexpectedEof
-            ),
-            _ => false,
-        };
-        if is_eof {
-            ArchiveError::fatal(ARCHIVE_ERRNO_FILE_FORMAT, "Truncated zstd file body")
-        } else {
-            ArchiveError::fatal(
+            CodecError::UnknownPrefix => ArchiveError::fatal(
                 ARCHIVE_ERRNO_MISC,
-                format!("Error during zstd decompression: {err}"),
-            )
+                "Error during zstd decompression: unknown frame magic",
+            ),
+            CodecError::UnsupportedFrameParameter => ArchiveError::fatal(
+                ARCHIVE_ERRNO_MISC,
+                "Error during zstd decompression: reserved bit set in frame header",
+            ),
+            other => ArchiveError::fatal(
+                ARCHIVE_ERRNO_MISC,
+                format!("Error during zstd decompression: {other}"),
+            ),
         }
-    }
-
-    fn read_exact_strict(
-        src: &mut DecryptReadAdapter<'_, '_>,
-        buf: &mut [u8],
-    ) -> ArchiveResult<()> {
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            let n = src.read(&mut buf[filled..]).map_err(|e| {
-                ArchiveError::fatal(ARCHIVE_ERRNO_MISC, format!("zstd read error: {e}"))
-            })?;
-            if n == 0 {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_FILE_FORMAT,
-                    "Truncated zstd file body",
-                ));
-            }
-            filled += n;
-        }
-        Ok(())
-    }
-
-    fn begin_frame(&mut self, src: &mut DecryptReadAdapter<'_, '_>) -> ArchiveResult<()> {
-        loop {
-            let mut magic_buf = [0u8; 4];
-            Self::read_exact_strict(src, &mut magic_buf)?;
-            let magic = u32::from_le_bytes(magic_buf);
-            if (magic & ZSTD_SKIPPABLE_MASK) == ZSTD_SKIPPABLE_START {
-                let mut len_buf = [0u8; 4];
-                Self::read_exact_strict(src, &mut len_buf)?;
-                let mut skip_rem = u64::from(u32::from_le_bytes(len_buf));
-                let mut scratch = [0u8; 4096];
-                while skip_rem > 0 {
-                    let take = (skip_rem as usize).min(scratch.len());
-                    Self::read_exact_strict(src, &mut scratch[..take])?;
-                    skip_rem -= take as u64;
-                }
-                continue;
-            }
-            if magic != ZSTD_MAGIC {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!("Error during zstd decompression: unknown frame magic {magic:#010x}"),
-                ));
-            }
-            let mut fhd_buf = [0u8; 1];
-            Self::read_exact_strict(src, &mut fhd_buf)?;
-            let fhd = fhd_buf[0];
-            if (fhd & 0x08) != 0 {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "Error during zstd decompression: reserved bit set in frame header",
-                ));
-            }
-            let prefix = [magic_buf[0], magic_buf[1], magic_buf[2], magic_buf[3], fhd];
-            let mut chained = (&prefix[..]).chain(&mut *src);
-            self.decoder.reset(&mut chained).map_err(Self::map_err)?;
-            self.frame_has_fcs = (fhd >> 6) != 0 || ((fhd >> 5) & 0x01) != 0;
-            self.frame_decoded_bytes = 0;
-            self.in_frame = true;
-            return Ok(());
-        }
-    }
-
-    fn verify_completed_frame(&self) -> ArchiveResult<()> {
-        if self.frame_has_fcs {
-            let expected = self.decoder.content_size();
-            if self.frame_decoded_bytes != expected {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!(
-                        "Zstd frame content size mismatch (expected {expected}, got {})",
-                        self.frame_decoded_bytes
-                    ),
-                ));
-            }
-        }
-        if let Some(expected_csum) = self.decoder.get_checksum_from_data() {
-            if let Some(actual_csum) = self.decoder.get_calculated_checksum() {
-                if expected_csum != actual_csum {
-                    return Err(ArchiveError::fatal(
-                        ARCHIVE_ERRNO_MISC,
-                        "Zstd frame checksum mismatch",
-                    ));
-                }
-            }
-        }
-        Ok(())
     }
 
     /// Decode a chunk into `dst`, returning `(produced, frame_finished)`.
@@ -1319,35 +1222,57 @@ impl ZipZstdDecoder {
         if dst.is_empty() {
             return Ok((0, false));
         }
+        let mut min_peek = 1usize;
         loop {
-            if !self.in_frame {
-                self.begin_frame(src)?;
+            let avail = src.peek_decrypted(min_peek)?;
+            let avail_len = avail.len();
+            let hit_eof = avail_len < min_peek;
+
+            if avail.is_empty() {
+                if self.in_frame {
+                    let step = self.decoder.decode_step(&[], dst).map_err(Self::map_err)?;
+                    let finished = step.status == DecodeStatus::FrameFinished;
+                    if finished {
+                        self.in_frame = false;
+                    }
+                    if step.produced > 0 || finished {
+                        return Ok((step.produced, finished));
+                    }
+                }
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_FILE_FORMAT,
+                    "Truncated zstd file body",
+                ));
             }
-            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
-                self.decoder
-                    .decode_blocks(&mut *src, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(Self::map_err)?;
-            }
-            if self.decoder.can_collect() > 0 {
-                let n = self.decoder.read(dst).map_err(|e| {
-                    ArchiveError::fatal(
-                        ARCHIVE_ERRNO_MISC,
-                        format!("Error during zstd decompression: {e}"),
-                    )
-                })?;
-                self.frame_decoded_bytes = self.frame_decoded_bytes.saturating_add(n as u64);
-                let finished = if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
-                    self.verify_completed_frame()?;
-                    self.in_frame = false;
-                    true
-                } else {
-                    false
-                };
-                return Ok((n, finished));
-            } else if self.decoder.is_finished() {
-                self.verify_completed_frame()?;
+
+            let step = self
+                .decoder
+                .decode_step(avail, dst)
+                .map_err(Self::map_err)?;
+            let consumed = step.consumed;
+            let produced = step.produced;
+            let status = step.status;
+            src.consume_decrypted(consumed)?;
+
+            if status == DecodeStatus::FrameFinished {
                 self.in_frame = false;
-                return Ok((0, true));
+                return Ok((produced, true));
+            }
+
+            if consumed > 0 || produced > 0 {
+                self.in_frame = true;
+                min_peek = 1;
+            } else if hit_eof {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_FILE_FORMAT,
+                    "Truncated zstd file body",
+                ));
+            } else {
+                min_peek = avail_len.saturating_add(1);
+            }
+
+            if produced > 0 {
+                return Ok((produced, false));
             }
         }
     }
@@ -1413,6 +1338,7 @@ struct ZipCore {
     end_of_entry: bool,
     init_decryption: bool,
     decrypt: DecryptBuf,
+    cached_zstd_decoder: Option<Box<ZipZstdDecoder>>,
 
     // Charset conversion options
     sconv: Option<StringConv>,
@@ -1450,6 +1376,7 @@ impl ZipCore {
             end_of_entry: false,
             init_decryption: false,
             decrypt: DecryptBuf::default(),
+            cached_zstd_decoder: None,
             sconv: None,
             sconv_utf8: None,
             compat_2x: false,
@@ -1458,7 +1385,12 @@ impl ZipCore {
     }
 
     fn reset_entry_decoders(&mut self) {
-        self.decoder = ActiveDecoder::None;
+        if let ActiveDecoder::Zstd(mut zstd) =
+            std::mem::replace(&mut self.decoder, ActiveDecoder::None)
+        {
+            zstd.reset();
+            self.cached_zstd_decoder = Some(zstd);
+        }
         self.decompress_init = false;
         self.end_of_entry = false;
         self.init_decryption = false;
@@ -3244,7 +3176,11 @@ impl ZipCore {
         out: &mut Vec<u8>,
     ) -> ArchiveResult<usize> {
         if !self.decompress_init {
-            self.decoder = ActiveDecoder::Zstd(Box::new(ZipZstdDecoder::new()));
+            let zstd = self
+                .cached_zstd_decoder
+                .take()
+                .unwrap_or_else(|| Box::new(ZipZstdDecoder::new()));
+            self.decoder = ActiveDecoder::Zstd(zstd);
             self.decompress_init = true;
         }
         out.resize(STREAM_CHUNK_SIZE, 0);

@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.97"
 license = "BSD-2-Clause"
 repository = "https://github.com/jafreck/libarchive-rs"
 keywords = ["archive", "tar", "zip", "compression", "libarchive"]
@@ -47,7 +47,7 @@ pbkdf2 = "0.13.0"
 quick-xml = { version = "0.43.0", features = ["encoding"] }
 regex = "1.13.2"
 ripemd = "0.2.0"
-ruzstd = "0.9.1"
+zstdr = "0.2.1"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
 twox-hash = { version = "2.1.5", default-features = false, features = ["std", "xxhash32", "xxhash64"] }

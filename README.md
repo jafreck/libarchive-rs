@@ -17,7 +17,7 @@ A 100% safe-Rust (`#![forbid(unsafe_code)]`) drop-in replacement for **[libarchi
   - *Streaming filters:* `gzip`, `bzip2`, `xz`, `lzma`, `zstd`, `lz4`, `compress`, `lzip`, `lzop`, `uuencode`, `b64encode`, and stacked filter chains.
 - **Ergonomic & C-parity APIs:** Idiomatic streaming Rust types (`Reader`, `Writer`, `Entry`, `ErrorKind`) at the crate root, with full `libarchive 3.8.12` C-parity APIs under `libarchive_pure::compat`.
 - **Hardened streaming extraction:** Constant-memory streaming, TOCTOU-free dirfd-relative extraction (`*at` syscalls via `rustix`), and built-in path-traversal, symlink-escape, and decompression-bomb protections.
-- **Platform & MSRV:** Unix-only (Linux, macOS, and BSDs; Windows is not supported). Requires Rust **1.89+**.
+- **Platform & MSRV:** Unix-only (Linux, macOS, and BSDs; Windows is not supported). Requires Rust **1.97+**.
 
 ## Quickstart
 
