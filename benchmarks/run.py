@@ -415,7 +415,11 @@ def fmt_ms(ms: float) -> str:
 def fmt_ratio(r: float) -> str:
     if r <= 0:
         return "n/a"
-    return f"`{r:.2f}×` (**{1.0 / r:.2f}× faster**)" if r < 1.0 else f"`{r:.2f}×` (`{r:.2f}× slower`)"
+    if r < 1.0:
+        s = f"{1.0 / r:.2f}"
+        return "1.00× (parity)" if s == "1.00" else f"**{s}× faster**"
+    s = f"{r:.2f}"
+    return "1.00× (parity)" if s == "1.00" else f"{s}× slower"
 
 
 def fmt_mib(mib: float) -> str:
@@ -425,25 +429,25 @@ def fmt_mib(mib: float) -> str:
 def scope_and_category_tables(
     primary_rows: List[Dict[str, Any]], secondary_rows: Optional[List[Dict[str, Any]]] = None
 ) -> List[str]:
-    """Build Scope and Category breakdown Markdown tables (single-profile or combined default+max)."""
+    """Build Scope and Category breakdown Markdown tables (single-profile or combined release + optimized release)."""
     lines: List[str] = []
     if secondary_rows is None:
         lines += [
-            "## Scope Breakdown (Geometric Mean, `Rust / C`; `< 1.00×` = Rust faster)", "",
-            "| Scope | Workloads | Geometric Mean (`Rust / C`) |",
+            "## Scope Breakdown (Geometric Mean Speed vs. C)", "",
+            "| Scope | Workloads | Speed vs. C |",
             "| --- | ---: | --- |",
         ]
         for sc in SCOPE_ORDER:
             sub = [x for x in primary_rows if x["scope"] == sc]
             if sub:
                 lines.append(f"| **{SCOPE_LABELS[sc]}** | {len(sub)} | {fmt_ratio(geomean([x['rust_over_c_ratio'] for x in sub]))} |")
-        lines.append(f"| **All Workloads Combined** | **{len(primary_rows)}** | **{fmt_ratio(geomean([x['rust_over_c_ratio'] for x in primary_rows]))}** |")
-        lines += ["", "## Category Breakdown", "", "| Category | Scope | Workloads | Geometric Mean (`Rust / C`) |", "| --- | --- | ---: | --- |"]
+        lines.append(f"| **All Workloads Combined** | **{len(primary_rows)}** | {fmt_ratio(geomean([x['rust_over_c_ratio'] for x in primary_rows]))} |")
+        lines += ["", "## Category Breakdown", "", "| Category | Scope | Workloads | Speed vs. C |", "| --- | --- | ---: | --- |"]
     else:
-        # primary_rows = max, secondary_rows = default
+        # primary_rows = max (optimized release), secondary_rows = default (release)
         lines += [
-            "**Scope Breakdown (Geometric Mean, `Rust / C`; `< 1.00×` = Rust faster):**", "",
-            "| Scope | Workloads | `default` (`Rust / C`) | `max` (`Rust / C`) |",
+            "**Scope Breakdown (Geometric Mean Speed vs. C):**", "",
+            "| Scope | Workloads | Release | Optimized release |",
             "| --- | ---: | --- | --- |",
         ]
         for sc in SCOPE_ORDER:
@@ -457,11 +461,11 @@ def scope_and_category_tables(
                 )
         lines.append(
             f"| **All Workloads Combined** | **{len(primary_rows)}** | "
-            f"**{fmt_ratio(geomean([x['rust_over_c_ratio'] for x in secondary_rows]))}** | "
-            f"**{fmt_ratio(geomean([x['rust_over_c_ratio'] for x in primary_rows]))}** |"
+            f"{fmt_ratio(geomean([x['rust_over_c_ratio'] for x in secondary_rows]))} | "
+            f"{fmt_ratio(geomean([x['rust_over_c_ratio'] for x in primary_rows]))} |"
         )
-        lines += ["", "**Category Breakdown (`max` and `default` profiles, `Rust / C`):**", "",
-                  "| Category | Scope | Workloads | `max` (`Rust / C`) | `default` (`Rust / C`) |",
+        lines += ["", "**Category Breakdown (Geometric Mean Speed vs. C):**", "",
+                  "| Category | Scope | Workloads | Release | Optimized release |",
                   "| --- | --- | ---: | --- | --- |"]
 
     seen_cats = list(dict.fromkeys((x["category"], x["scope"]) for x in primary_rows))
@@ -473,7 +477,7 @@ def scope_and_category_tables(
         else:
             ds = [x for x in secondary_rows if x["category"] == cat]
             dg = fmt_ratio(geomean([x["rust_over_c_ratio"] for x in ds]))
-            lines.append(f"| {cat} | `{sc}` | {len(ms)} | {mg} | {dg} |")
+            lines.append(f"| {cat} | `{sc}` | {len(ms)} | {dg} | {mg} |")
     lines.append("")
     return lines
 
@@ -513,7 +517,7 @@ def render_markdown(mode: str, profile: str, env: Dict[str, Any], rows: List[Dic
     by_name = {x["name"]: x for x in rows}
     if any(x["scope"] == "multithreaded" for x in rows):
         lines += ["## Multithreaded Scaling", "",
-                  "| Workload | Threads | C med (ms, speedup) | Rust med (ms, speedup) | `Rust / C` |",
+                  "| Workload | Threads | C med (ms, speedup) | Rust med (ms, speedup) | Speed vs. C |",
                   "| --- | ---: | --- | --- | --- |"]
         for prefix, label in (("mt_targz_read_64", "64x256 KiB tar.gz read"), ("mt_zip_read_64", "64x256 KiB ZIP deflate read")):
             if base := by_name.get(f"{prefix}_1t"):
@@ -536,25 +540,63 @@ def render_markdown(mode: str, profile: str, env: Dict[str, Any], rows: List[Dic
     return "\n".join(lines) + "\n"
 
 
-def render_readme_summary(default_json: Path, max_json: Path) -> str:
-    d_data = json.loads(default_json.read_text(encoding="utf-8"))
-    m_data = json.loads(max_json.read_text(encoding="utf-8"))
-    m_env, m_rows = m_data["env"], m_data["benchmarks"]
+USER_FACING_WORKLOADS: Sequence[Tuple[str, str]] = (
+    ("`tar` PAX write (32 MiB stream)", "tar_pax_write_large_32m"),
+    ("`tar` PAX read (32 MiB stream)", "tar_pax_read_large_32m"),
+    ("`tar` PAX write (5k small files)", "tar_pax_write_small_5k"),
+    ("`tar` PAX read (5k small files)", "tar_pax_read_small_5k"),
+    ("`tar.gz` write (level 6)", "targz_write_l6_8m"),
+    ("`tar.gz` read", "targz_read_8m"),
+    ("`tar.zst` write (level 3)", "tarzst_write_l3_8m"),
+    ("`tar.zst` read", "tarzst_read_8m"),
+    ("`tar.xz` write (level 6)", "tarxz_write_l6_2m"),
+    ("`tar.xz` read", "tarxz_read_2m"),
+    ("`tar.bz2` write (level 9)", "tarbz2_write_l9_8m"),
+    ("`tar.bz2` read", "tarbz2_read_8m"),
+    ("`tar.lz4` write", "tarlz4_write_8m"),
+    ("`tar.lz4` read", "tarlz4_read_8m"),
+    ("`zip` deflate write", "zip_deflate_write_8m"),
+    ("`zip` deflate read", "zip_deflate_read_8m"),
+    ("`zip` zstd write", "zip_zstd_write_8m"),
+    ("`zip` zstd read", "zip_zstd_read_8m"),
+    ("`zip` AES-256 write", "zip_aes256_write_4m"),
+    ("`zip` AES-256 read", "zip_aes256_read_4m"),
+    ("`7z` LZMA2 write", "7zip_lzma2_write_2m"),
+    ("`7z` LZMA2 read", "7zip_lzma2_read_2m"),
+    ("Disk read (1,500 files)", "disk_read_tree_1500"),
+    ("Disk extract (1,500 files)", "disk_write_extract_1500"),
+)
+
+
+def fmt_mib_compact(mib: float) -> str:
+    if mib <= 0:
+        return "—"
+    if mib >= 1000.0:
+        return f"{mib / 1024.0:.2f} GiB/s"
+    return f"{mib:.0f} MiB/s" if mib >= 100.0 else f"{mib:.1f} MiB/s"
+
+
+def render_readme_summary(results_json: Path) -> str:
+    data = json.loads(results_json.read_text(encoding="utf-8"))
+    env, rows = data["env"], data["benchmarks"]
+    by_name = {r["name"]: r for r in rows}
     lines = [
-        "## Performance Benchmarks", "",
-        f"A single unified native harness ([`benchmarks/`](benchmarks/README.md), `libarchive-bench --engine c|rust`) "
-        f"compares `libarchive-rs` (`#![forbid(unsafe_code)]`, pure-Rust crates) directly against pinned C "
-        f"**libarchive 3.8.12** (`{m_env['c_version_details']}`, git `{m_env['baseline_sha'][:12]}`) across "
-        f"**{len(m_rows)} workloads in 9 categories (5 scopes)** and **{m_env['rounds']} symmetric interleaved rounds** "
-        f"(20 pooled samples/workload) on an {m_env['cpu']} ({m_env['cores']} cores, {m_env['ram_gib']} GiB RAM, "
-        f"{m_env['os']}, `{m_env['rustc'].split(' (')[0]}`, `{m_env['cxx'].split(' (')[0]}`) under two symmetric build profiles:", "",
-        "- **`default`:** Cargo `--release` (`opt-level=3`, `lto=false`, `codegen-units=16`) vs standard CMake Release (`-O3 -DNDEBUG`, shared `libarchive`).",
-        "- **`max`:** Cargo `--profile max` (`opt-level=3`, `lto=\"fat\"`, `codegen-units=1`, `panic=\"abort\"`, `-C target-cpu=native`) vs static C `libarchive.a` (`-DBUILD_SHARED_LIBS=OFF`, `-O3 -DNDEBUG -flto -mcpu=native`).", "",
-        f"All **{len(m_rows)}/{len(m_rows)} parity checks pass** in both profiles (exact entry counts, byte counts, "
-        "FNV-1a payload/metadata digests, and in-process cross-engine C decoding of every Rust-written archive). "
-        "Note that C `libarchive` links native C/ASM system codec libraries (`zlib`, `libzstd`, `liblzma`, `liblz4`, "
-        "`bz2lib`, `libxml2`, `CommonCrypto`), whereas `libarchive-rs` uses 100% safe pure-Rust crates.", "",
-        *scope_and_category_tables(m_rows, d_data["benchmarks"]),
+        "## Benchmarks", "",
+        f"A unified native harness ([`benchmarks/`](benchmarks/README.md)) compares **`libarchive-pure`** "
+        f"(`cargo --release`) directly against pinned C **libarchive 3.8.12** (CMake `Release`, `-O3 -DNDEBUG`) "
+        f"across {env['rounds']} interleaved rounds (20 samples per workload, {env['cpu']}, "
+        f"`{env['rustc'].split(' (')[0]}` vs `{env['cxx'].split(' (')[0]}`).", "",
+        "| Workload | C `libarchive` | `libarchive-rs` | vs. C |",
+        "| --- | ---: | ---: | --- |",
+    ]
+    for label, name in USER_FACING_WORKLOADS:
+        if row := by_name.get(name):
+            ct = fmt_mib_compact(row["c_stats"]["mib_per_sec"])
+            rt = fmt_mib_compact(row["rust_stats"]["mib_per_sec"])
+            lines.append(f"| {label} | {ct} | {rt} | {fmt_ratio(row['rust_over_c_ratio'])} |")
+    lines += [
+        "",
+        f"All **{len(rows)}/{len(rows)} parity checks pass** across the full suite.",
     ]
     return "\n".join(lines)
 
@@ -577,7 +619,8 @@ def main() -> None:
     args = p.parse_args()
 
     if args.readme_summary:
-        print(render_readme_summary(args.out_dir / "full_results.json", args.out_dir / "full_max_results.json"))
+        fname = "full_max_results.json" if args.profile == "max" else "full_results.json"
+        print(render_readme_summary(args.out_dir / fname))
         return
 
     profile = args.profile

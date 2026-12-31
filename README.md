@@ -90,26 +90,37 @@ Correctness was verified against a live C `libarchive 3.8.12` differential oracl
 
 ## Benchmarks
 
-A unified native harness ([`benchmarks/`](benchmarks/README.md)) compares `libarchive-pure` against pinned C **libarchive 3.8.12** across **67 workloads** (4 interleaved rounds, Apple M2 Max, `rustc 1.100.1` vs `Apple clang 21.0.0`) under two symmetric build profiles:
+A unified native harness ([`benchmarks/`](benchmarks/README.md)) compares **`libarchive-pure`** (`cargo --release`) directly against pinned C **libarchive 3.8.12** (CMake `Release`, `-O3 -DNDEBUG`) across 4 interleaved rounds (20 samples per workload, Apple M2 Max, `rustc 1.100.1` vs `Apple clang 21.0.0`).
 
-- **`default`:** Cargo `--release` vs CMake Release (shared `libarchive`).
-- **`max`:** Cargo `--profile max` (fat LTO, `target-cpu=native`) vs static C `libarchive.a` (`-O3 -flto -mcpu=native`).
+| Workload | C `libarchive` | `libarchive-rs` | vs. C |
+| --- | ---: | ---: | --- |
+| `tar` PAX write (32 MiB stream) | 49.07 GiB/s | 46.44 GiB/s | 1.06× slower |
+| `tar` PAX read (32 MiB stream) | 46.50 GiB/s | 53.20 GiB/s | **1.14× faster** |
+| `tar` PAX write (5k small files) | 325 MiB/s | 488 MiB/s | **1.50× faster** |
+| `tar` PAX read (5k small files) | 1.20 GiB/s | 1.28 GiB/s | **1.07× faster** |
+| `tar.gz` write (level 6) | 49.8 MiB/s | 125 MiB/s | **2.52× faster** |
+| `tar.gz` read | 0.98 GiB/s | 853 MiB/s | 1.18× slower |
+| `tar.zst` write (level 3) | 447 MiB/s | 235 MiB/s | 1.90× slower |
+| `tar.zst` read | 1.38 GiB/s | 869 MiB/s | 1.63× slower |
+| `tar.xz` write (level 6) | 7.8 MiB/s | 5.3 MiB/s | 1.47× slower |
+| `tar.xz` read | 101 MiB/s | 79.6 MiB/s | 1.26× slower |
+| `tar.bz2` write (level 9) | 15.3 MiB/s | 14.3 MiB/s | 1.07× slower |
+| `tar.bz2` read | 66.7 MiB/s | 63.8 MiB/s | 1.05× slower |
+| `tar.lz4` write | 922 MiB/s | 812 MiB/s | 1.14× slower |
+| `tar.lz4` read | 2.49 GiB/s | 2.07 GiB/s | 1.21× slower |
+| `zip` deflate write | 51.0 MiB/s | 128 MiB/s | **2.50× faster** |
+| `zip` deflate read | 0.99 GiB/s | 856 MiB/s | 1.19× slower |
+| `zip` zstd write | 178 MiB/s | 194 MiB/s | **1.09× faster** |
+| `zip` zstd read | 1.30 GiB/s | 1.42 GiB/s | **1.09× faster** |
+| `zip` AES-256 write | 37.7 MiB/s | 98.9 MiB/s | **2.63× faster** |
+| `zip` AES-256 read | 136 MiB/s | 291 MiB/s | **2.13× faster** |
+| `7z` LZMA2 write | 7.7 MiB/s | 5.3 MiB/s | 1.47× slower |
+| `7z` LZMA2 read | 111 MiB/s | 94.8 MiB/s | 1.17× slower |
+| Disk read (1,500 files) | 55.1 MiB/s | 60.8 MiB/s | **1.10× faster** |
+| Disk extract (1,500 files) | 19.2 MiB/s | 16.9 MiB/s | 1.14× slower |
 
-All **67/67 parity checks pass**, including in-process C decoding of every Rust-written archive.
-
-| Scope | Workloads | `default` (`Rust / C`) | `max` (`Rust / C`) |
-| --- | ---: | --- | --- |
-| Uncompressed Containers | 27 | `0.63×` (**1.58× faster**) | `0.63×` (**1.59× faster**) |
-| Compression Filters & Formats | 28 | `1.17×` | `1.14×` |
-| Core Subsystems (Auto-Detect / Match / LinkResolver) | 4 | `0.83×` (**1.21× faster**) | `0.86×` (**1.16× faster**) |
-| Real Disk I/O (ReadDisk / WriteDisk) | 2 | `0.97×` (**1.03× faster**) | `1.02×` |
-| Multithreaded Scaling (1/4/8T) | 6 | `1.99×` | `1.97×` |
-| **All Workloads Combined** | **67** | **`0.93×` (1.07× faster)** | **`0.93×` (1.08× faster)** |
-
-*Geometric mean of `Rust / C` time; `< 1.00×` means Rust is faster.*
-
-- **Container formats:** Pure-Rust `zip`/`zip64` (**3.8× faster**), `iso9660` (**11.4× faster**), `warc` (**2.0–6.1× faster**), and `tar`/PAX (**1.05× faster**) consistently beat C.
-- **Compression:** C links native C/ASM codecs (`zlib`, `libzstd`, `liblzma`, `liblz4`, `bz2lib`), while `libarchive-pure` uses pure-Rust codecs. Encrypted `zip` AES-256 (**1.4–2.0× faster**), `tar.b64`, and `targz -1` lead; pure-Rust `zstd` (`ruzstd`) accounts for most of the remaining compression gap.
+- **Codec stack:** C links native C/ASM libraries (`zlib`, `libzstd`, `liblzma`, `liblz4`, `bz2lib`), while `libarchive-pure` uses zero-FFI native Rust crates (`zlib-rs`, `zstdr`, `lzma-rust2`, `lz4_flex`, `crabz2`).
+- **Full 67-workload suite:** Additional formats (`cpio`, `ar`, `iso9660`, `mtree`, `xar`, `warc`, `tar.Z`, `tar.b64`, `7z` PPMd), uncompressed `zip`/`7z` store, multithreaded scaling (`1/4/8T`), internal subsystem microbenchmarks, and static LTO + native-CPU builds (`--profile max`) are available in [`benchmarks/`](benchmarks/README.md). All **67/67 parity checks pass**, including in-process C decoding of every Rust-written archive.
 - **Reproduce locally:** See [`benchmarks/README.md`](benchmarks/README.md) for methodology, or run:
 
 ```sh
