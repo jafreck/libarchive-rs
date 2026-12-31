@@ -50,8 +50,16 @@ const MIN_ZSTD_FRAME_SIZE: usize = 8;
 /// Maximum lookahead scanned when skipping leading skippable frames during bidding.
 const BID_MAX_LOOKAHEAD: usize = 64 * 1024;
 
-/// Internal streaming I/O buffer size (128 KiB, matching Zstandard max block size).
+/// Internal streaming read buffer size (128 KiB, matching Zstandard max block size).
 const STREAM_BUF_SIZE: usize = 128 * 1024;
+
+/// Minimum remaining output space required for `zstdr` to write a full 128 KiB
+/// block directly into `out_buf` (`compress_bound(128 KiB) = 131_584`, plus margin).
+const MIN_DIRECT_OUT_SPACE: usize = RAW_BLOCK_MAX_SIZE + (RAW_BLOCK_MAX_SIZE >> 8) + 64;
+
+/// Streaming write output buffer size (256 KiB, comfortably exceeding
+/// `ZSTD_CStreamOutSize()` so `zstdr` stays on its direct-output fast path).
+const STREAM_WRITE_BUF_SIZE: usize = 256 * 1024;
 
 /// Maximum uncompressed bytes in a single raw Zstandard block (128 KiB).
 const RAW_BLOCK_MAX_SIZE: usize = 128 * 1024;
@@ -221,7 +229,7 @@ fn make_zstdr_encoder(
         ..EncoderOptions::default()
     };
     opts.frame.write_checksum = checksum;
-    if threads > 1 {
+    if threads >= 1 {
         opts.workers.workers = (threads as usize).min(256);
     }
     if long_distance > 0 {
@@ -502,7 +510,7 @@ impl<W: Write> ZstdEncoder<W> {
             writer: Some(writer),
             options,
             encoder: Some(encoder),
-            out_buf: vec![0u8; STREAM_BUF_SIZE],
+            out_buf: vec![0u8; STREAM_WRITE_BUF_SIZE],
             cur_frame_in: 0,
             raw_buf: Vec::new(),
             wrote_any_frame: false,
@@ -523,7 +531,7 @@ impl<W: Write> ZstdEncoder<W> {
             options,
             encoder,
             out_buf: if options.mode == ZstdCompressionMode::Fastest {
-                vec![0u8; STREAM_BUF_SIZE]
+                vec![0u8; STREAM_WRITE_BUF_SIZE]
             } else {
                 Vec::new()
             },
@@ -868,6 +876,11 @@ impl ReadFilter for ZstdReadFilter<'_> {
         "zstd"
     }
 
+    #[inline]
+    fn preferred_chunk_size(&self) -> Option<usize> {
+        Some(STREAM_BUF_SIZE)
+    }
+
     fn read(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
         if dst.is_empty() || self.eof {
             return Ok(0);
@@ -1126,6 +1139,11 @@ impl ZstdWriteFilter {
                         }
                         return Ok(());
                     }
+                    if self.out_pos > 0 && self.out_buf.len() - self.out_pos < MIN_DIRECT_OUT_SPACE
+                    {
+                        next.write_all(&self.out_buf[..self.out_pos])?;
+                        self.out_pos = 0;
+                    }
                     let slice = if self.max_frame_in < usize::MAX {
                         let rem = self.max_frame_in.saturating_sub(self.cur_frame_in);
                         let end = in_pos + (src.len() - in_pos).min(rem);
@@ -1319,8 +1337,8 @@ impl WriteFilter for ZstdWriteFilter {
             self.threads,
             self.long_distance,
         )?);
-        if self.out_buf.len() != STREAM_BUF_SIZE {
-            self.out_buf.resize(STREAM_BUF_SIZE, 0);
+        if self.out_buf.len() != STREAM_WRITE_BUF_SIZE {
+            self.out_buf.resize(STREAM_WRITE_BUF_SIZE, 0);
         }
         self.out_pos = 0;
         self.cur_frame_in = 0;
