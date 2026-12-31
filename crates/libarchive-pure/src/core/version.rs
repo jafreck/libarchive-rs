@@ -23,7 +23,7 @@ pub const ARCHIVE_VERSION_DETAILS: &str = concat!(
     " liblzma/lzma-rust2",
     " bz2lib/bzip2-rs",
     " liblz4/lz4_flex",
-    " libzstd/ruzstd",
+    " libzstd/zstdr",
     " libb2/bundled",
 );
 
@@ -72,7 +72,7 @@ pub const fn archive_liblz4_version() -> Option<&'static str> {
 /// Pure-Rust zstd backend identifier (`archive_libzstd_version()`).
 #[inline]
 pub const fn archive_libzstd_version() -> Option<&'static str> {
-    Some("ruzstd")
+    Some("zstdr")
 }
 
 /// LZO2 native library version (`None`; LZO is handled in pure Rust without C liblzo2).

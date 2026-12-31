@@ -62,7 +62,7 @@ encoding_rs = { workspace = true }
 flate2 = { workspace = true }
 lz4_flex = { workspace = true }
 lzma-rust2 = { workspace = true }
-ruzstd = { workspace = true }
+zstdr = { workspace = true }
 twox-hash = { workspace = true }
 
 # Optional format/crypto crates

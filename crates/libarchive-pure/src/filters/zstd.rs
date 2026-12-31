@@ -3,17 +3,19 @@
 //! (such as ZIP method 93 and 7zip).
 //!
 //! Mirrors `libarchive/archive_read_support_filter_zstd.c` and
-//! `libarchive/archive_write_add_filter_zstd.c` using pure-Rust `ruzstd` with
+//! `libarchive/archive_write_add_filter_zstd.c` using pure-Rust `zstdr` with
 //! `#![forbid(unsafe_code)]` and zero child-process spawning.
 
-use std::io::{self, Cursor, Read, Write};
+use std::io::{self, Read, Write};
 
 use crate::core::codes::FilterCode;
 use crate::core::error::{ArchiveError, ArchiveResult, ARCHIVE_ERRNO_MISC};
 use crate::core::options::OptionOutcome;
-use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-use ruzstd::decoding::{BlockDecodingStrategy, FrameDecoder};
-use ruzstd::encoding::{CompressionLevel, FrameCompressor, MatchGeneratorDriver};
+use zstdr::xxhash::Xxh64;
+use zstdr::{
+    CodecError, DecodeStatus, Decoder, DecoderOptions, EncodeStatus, Encoder, EncoderOptions,
+    EndDirective, ParameterSwitch, ResetDirective,
+};
 
 use crate::filters::chain::FilterNode;
 use crate::filters::traits::{ReadFilter, ReadFilterBidder, ReadStream, WriteFilter, WriteSink};
@@ -48,17 +50,20 @@ const MIN_ZSTD_FRAME_SIZE: usize = 8;
 /// Maximum lookahead scanned when skipping leading skippable frames during bidding.
 const BID_MAX_LOOKAHEAD: usize = 64 * 1024;
 
-/// Default bounded frame input size for O(1)-memory streaming compression (1 MiB).
+/// Internal streaming I/O buffer size (128 KiB, matching Zstandard max block size).
+const STREAM_BUF_SIZE: usize = 128 * 1024;
+
+/// Maximum uncompressed bytes in a single raw Zstandard block (128 KiB).
+const RAW_BLOCK_MAX_SIZE: usize = 128 * 1024;
+
+/// Default bounded frame input size for `ZstdEncoderOptions` (1 MiB).
 const DEFAULT_STREAM_FRAME_BYTES: usize = 1024 * 1024;
 
-/// Hard upper bound on buffered uncompressed bytes per frame to preserve O(1) memory.
+/// Hard upper bound on `ZstdEncoderOptions::max_frame_size`.
 const MAX_BUFFERED_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 /// Minimum allowed value for `max-frame-in` / `max-frame-size` / `max-frame-out`.
 const MIN_CONFIGURED_MAX_FRAME_SIZE: usize = 1024;
-
-/// Stack chunk size when skipping skippable frame payloads from a generic `Read`.
-const SKIP_SCRATCH_SIZE: usize = 16 * 1024;
 
 #[inline]
 fn le32(bytes: &[u8]) -> u32 {
@@ -78,16 +83,6 @@ pub enum ZstdCompressionMode {
     Fastest,
     /// Uncompressed raw Zstandard blocks wrapped in a valid Zstandard frame.
     Uncompressed,
-}
-
-impl ZstdCompressionMode {
-    #[inline]
-    const fn to_ruzstd_level(self) -> CompressionLevel {
-        match self {
-            Self::Fastest => CompressionLevel::Fastest,
-            Self::Uncompressed => CompressionLevel::Uncompressed,
-        }
-    }
 }
 
 /// Configuration options for [`ZstdEncoder`] and [`compress_zstd_with_options`].
@@ -171,120 +166,122 @@ impl ZstdEncoderOptions {
     }
 }
 
-/// Read exact bytes or return `Ok(false)` if clean EOF occurs before the first byte.
-///
-/// Returns a truncated-input error if EOF occurs mid-read.
-fn read_exact_or_clean_eof<R: Read>(source: &mut R, buf: &mut [u8]) -> ArchiveResult<bool> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match source.read(&mut buf[filled..]) {
-            Ok(0) => {
-                if filled == 0 {
-                    return Ok(false);
-                }
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "Truncated zstd input",
-                ));
-            }
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!("Zstd input read error: {err}"),
-                ));
-            }
+fn map_zstdr_decode_error(err: CodecError) -> ArchiveError {
+    match err {
+        CodecError::ChecksumMismatch => {
+            ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Zstd frame checksum mismatch")
         }
+        CodecError::UnknownPrefix => ArchiveError::fatal(
+            ARCHIVE_ERRNO_MISC,
+            "Zstd decompression failed: unknown frame magic",
+        ),
+        CodecError::UnsupportedFrameParameter => ArchiveError::fatal(
+            ARCHIVE_ERRNO_MISC,
+            "Zstd decompression failed: reserved bit set or unsupported frame parameter",
+        ),
+        CodecError::WindowTooLarge => ArchiveError::fatal(
+            ARCHIVE_ERRNO_MISC,
+            "Zstd decompression failed: window size exceeds maximum limit",
+        ),
+        other => ArchiveError::fatal(
+            ARCHIVE_ERRNO_MISC,
+            format!("Zstd decompression failed: {other}"),
+        ),
     }
-    Ok(true)
 }
 
-fn read_exact_strict<R: Read>(source: &mut R, buf: &mut [u8]) -> ArchiveResult<()> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match source.read(&mut buf[filled..]) {
-            Ok(0) => {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "Truncated zstd input",
-                ));
-            }
-            Ok(n) => filled += n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!("Zstd input read error: {err}"),
-                ));
-            }
-        }
-    }
-    Ok(())
+fn map_zstdr_encode_error(err: CodecError) -> ArchiveError {
+    ArchiveError::fatal(
+        ARCHIVE_ERRNO_MISC,
+        format!("Zstd compression failed: {err}"),
+    )
 }
 
-fn skip_exact_strict<R: Read>(source: &mut R, mut remaining: u64) -> ArchiveResult<()> {
-    let mut scratch = [0u8; SKIP_SCRATCH_SIZE];
-    while remaining > 0 {
-        let want = (remaining as usize).min(scratch.len());
-        match source.read(&mut scratch[..want]) {
-            Ok(0) => {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "Truncated zstd skippable frame",
-                ));
-            }
-            Ok(n) => remaining -= n as u64,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!("Zstd input read error: {err}"),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn map_frame_decoder_error(err: FrameDecoderError) -> ArchiveError {
-    let is_eof = match &err {
-        FrameDecoderError::ReadFrameHeaderError(
-            ReadFrameHeaderError::MagicNumberReadError(e)
-            | ReadFrameHeaderError::FrameDescriptorReadError(e)
-            | ReadFrameHeaderError::WindowDescriptorReadError(e)
-            | ReadFrameHeaderError::DictionaryIdReadError(e)
-            | ReadFrameHeaderError::FrameContentSizeReadError(e),
-        )
-        | FrameDecoderError::FailedToReadChecksum(e)
-        | FrameDecoderError::FailedToDrainDecodebuffer(e) => {
-            e.kind() == io::ErrorKind::UnexpectedEof
-        }
-        FrameDecoderError::FailedToReadBlockHeader(e) => {
-            matches!(
-                e,
-                ruzstd::decoding::errors::BlockHeaderReadError::ReadError(ioe)
-                    if ioe.kind() == io::ErrorKind::UnexpectedEof
-            )
-        }
-        FrameDecoderError::FailedToReadBlockBody(e) => {
-            matches!(
-                e,
-                ruzstd::decoding::errors::DecodeBlockContentError::ReadError { source, .. }
-                    if source.kind() == io::ErrorKind::UnexpectedEof
-            )
-        }
-        _ => false,
+fn make_zstdr_decoder(max_window_size: u64) -> Decoder {
+    let clamped = usize::try_from(max_window_size)
+        .unwrap_or(usize::MAX)
+        .max(1024);
+    let opts = DecoderOptions {
+        max_window_size: Some(clamped),
+        verify_checksum: true,
+        ..DecoderOptions::default()
     };
+    Decoder::new(opts)
+        .unwrap_or_else(|_| Decoder::new(DecoderOptions::default()).expect("default zstdr decoder"))
+}
 
-    if is_eof {
-        ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Truncated zstd input")
-    } else {
+fn make_zstdr_encoder(
+    level: i32,
+    checksum: bool,
+    threads: i32,
+    long_distance: i32,
+) -> ArchiveResult<Encoder> {
+    let mut opts = EncoderOptions {
+        level,
+        ..EncoderOptions::default()
+    };
+    opts.frame.write_checksum = checksum;
+    if threads > 1 {
+        opts.workers.workers = (threads as usize).min(256);
+    }
+    if long_distance > 0 {
+        opts.long_distance.mode = ParameterSwitch::Enable;
+        opts.search.window_log = Some(long_distance as u32);
+    }
+    Encoder::new(opts).map_err(map_zstdr_encode_error)
+}
+
+/// Write a single RFC 8878 Zstandard frame composed exclusively of raw
+/// uncompressed blocks (used for [`ZstdCompressionMode::Uncompressed`]).
+fn write_uncompressed_zstd_frame<W: Write>(
+    writer: &mut W,
+    input: &[u8],
+    checksum: bool,
+) -> ArchiveResult<()> {
+    let fhd = if checksum { 0x04u8 } else { 0x00u8 };
+    let header = [
+        ZSTD_MAGIC_BYTES[0],
+        ZSTD_MAGIC_BYTES[1],
+        ZSTD_MAGIC_BYTES[2],
+        ZSTD_MAGIC_BYTES[3],
+        fhd,
+        0x38, // 128 KiB window descriptor
+    ];
+    let map_io = |err: io::Error| {
         ArchiveError::fatal(
             ARCHIVE_ERRNO_MISC,
-            format!("Zstd decompression failed: {err}"),
+            format!("Zstd output write error: {err}"),
         )
+    };
+    writer.write_all(&header).map_err(map_io)?;
+
+    if input.is_empty() {
+        writer.write_all(&[0x01, 0x00, 0x00]).map_err(map_io)?;
+    } else {
+        let mut offset = 0usize;
+        while offset < input.len() {
+            let end = (offset + RAW_BLOCK_MAX_SIZE).min(input.len());
+            let chunk = &input[offset..end];
+            let is_last = u32::from(end == input.len());
+            let hdr_u24 = is_last | ((chunk.len() as u32) << 3);
+            let bh = [
+                (hdr_u24 & 0xFF) as u8,
+                ((hdr_u24 >> 8) & 0xFF) as u8,
+                ((hdr_u24 >> 16) & 0xFF) as u8,
+            ];
+            writer.write_all(&bh).map_err(map_io)?;
+            writer.write_all(chunk).map_err(map_io)?;
+            offset = end;
+        }
     }
+
+    if checksum {
+        let mut hasher = Xxh64::new(0);
+        hasher.update(input);
+        let csum = (hasher.digest() as u32).to_le_bytes();
+        writer.write_all(&csum).map_err(map_io)?;
+    }
+    Ok(())
 }
 
 /// Reusable streaming multi-frame Zstandard decoder over any [`std::io::Read`].
@@ -296,11 +293,14 @@ fn map_frame_decoder_error(err: FrameDecoderError) -> ArchiveError {
 /// Suitable both for [`ZstdReadFilter`] and for archive formats (ZIP method 93, 7zip).
 pub struct ZstdDecoder<R: Read> {
     source: R,
-    decoder: FrameDecoder,
+    decoder: Decoder,
+    max_window_size: u64,
+    in_buf: Vec<u8>,
+    in_pos: usize,
+    in_len: usize,
     in_frame: bool,
     eof: bool,
-    frame_has_fcs: bool,
-    frame_decoded_bytes: u64,
+    source_eof: bool,
 }
 
 impl<R: Read> ZstdDecoder<R> {
@@ -313,28 +313,33 @@ impl<R: Read> ZstdDecoder<R> {
     /// Wrap `source` in a streaming Zstandard decoder with an explicit maximum
     /// window size bound.
     pub fn with_max_window_size(source: R, max_window_size: u64) -> Self {
-        let mut decoder = FrameDecoder::new();
-        decoder.set_max_window_size(max_window_size);
         Self {
             source,
-            decoder,
+            decoder: make_zstdr_decoder(max_window_size),
+            max_window_size,
+            in_buf: vec![0u8; STREAM_BUF_SIZE],
+            in_pos: 0,
+            in_len: 0,
             in_frame: false,
             eof: false,
-            frame_has_fcs: false,
-            frame_decoded_bytes: 0,
+            source_eof: false,
         }
     }
 
     /// Adjust the maximum accepted window size in bytes.
     #[inline]
     pub fn set_max_window_size(&mut self, max_window_size: u64) {
-        self.decoder.set_max_window_size(max_window_size);
+        self.max_window_size = max_window_size;
+        let clamped = usize::try_from(max_window_size)
+            .unwrap_or(usize::MAX)
+            .max(1024);
+        let _ = self.decoder.set_max_window_size(clamped);
     }
 
     /// Return the current maximum accepted window size in bytes.
     #[inline]
     pub fn max_window_size(&self) -> u64 {
-        self.decoder.max_window_size()
+        self.max_window_size
     }
 
     /// Borrow the underlying reader.
@@ -355,81 +360,36 @@ impl<R: Read> ZstdDecoder<R> {
         self.source
     }
 
-    fn verify_completed_frame(&self) -> ArchiveResult<()> {
-        if self.frame_has_fcs {
-            let expected_size = self.decoder.content_size();
-            if self.frame_decoded_bytes != expected_size {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!(
-                        "Zstd frame content size mismatch (expected {expected_size}, decoded {})",
-                        self.frame_decoded_bytes
-                    ),
-                ));
-            }
+    fn refill_input(&mut self) -> ArchiveResult<usize> {
+        if self.in_pos > 0 && self.in_pos < self.in_len {
+            self.in_buf.copy_within(self.in_pos..self.in_len, 0);
+            self.in_len -= self.in_pos;
+            self.in_pos = 0;
+        } else if self.in_pos >= self.in_len {
+            self.in_pos = 0;
+            self.in_len = 0;
         }
-        if let Some(expected_checksum) = self.decoder.get_checksum_from_data() {
-            if let Some(actual_checksum) = self.decoder.get_calculated_checksum() {
-                if expected_checksum != actual_checksum {
+        if self.in_len == self.in_buf.len() {
+            return Ok(0);
+        }
+        loop {
+            match self.source.read(&mut self.in_buf[self.in_len..]) {
+                Ok(0) => {
+                    self.source_eof = true;
+                    return Ok(0);
+                }
+                Ok(n) => {
+                    self.in_len += n;
+                    return Ok(n);
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
                     return Err(ArchiveError::fatal(
                         ARCHIVE_ERRNO_MISC,
-                        format!(
-                            "Zstd frame checksum mismatch (expected {expected_checksum:#010x}, got {actual_checksum:#010x})"
-                        ),
+                        format!("Zstd input read error: {err}"),
                     ));
                 }
             }
-        }
-        Ok(())
-    }
-
-    /// Start the next regular Zstandard frame, skipping any skippable frames.
-    ///
-    /// Returns `Ok(true)` if a new regular frame was initialized, or `Ok(false)`
-    /// on clean EOF between frames.
-    fn begin_next_frame(&mut self) -> ArchiveResult<bool> {
-        loop {
-            let mut magic_buf = [0u8; 4];
-            if !read_exact_or_clean_eof(&mut self.source, &mut magic_buf)? {
-                self.eof = true;
-                return Ok(false);
-            }
-            let magic = u32::from_le_bytes(magic_buf);
-            if is_skippable_magic(magic) {
-                let mut len_buf = [0u8; 4];
-                read_exact_strict(&mut self.source, &mut len_buf)?;
-                let skip_len = u64::from(u32::from_le_bytes(len_buf));
-                skip_exact_strict(&mut self.source, skip_len)?;
-                continue;
-            }
-            if magic != ZSTD_MAGIC {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    format!("Zstd decompression failed: unknown frame magic {magic:#010x}"),
-                ));
-            }
-
-            let mut fhd_buf = [0u8; 1];
-            read_exact_strict(&mut self.source, &mut fhd_buf)?;
-            let fhd = fhd_buf[0];
-            // RFC 8878 Section 3.1.1.1.1: Reserved_bit (bit 3) MUST be zero.
-            if (fhd & 0x08) != 0 {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "Zstd decompression failed: reserved bit set in frame header descriptor",
-                ));
-            }
-
-            let prefix = [magic_buf[0], magic_buf[1], magic_buf[2], magic_buf[3], fhd];
-            let mut chained = (&prefix[..]).chain(&mut self.source);
-            self.decoder
-                .reset(&mut chained)
-                .map_err(map_frame_decoder_error)?;
-
-            self.frame_has_fcs = (fhd >> 6) != 0 || ((fhd >> 5) & 0x01) != 0;
-            self.frame_decoded_bytes = 0;
-            self.in_frame = true;
-            return Ok(true);
         }
     }
 
@@ -440,36 +400,71 @@ impl<R: Read> ZstdDecoder<R> {
         }
 
         loop {
-            if !self.in_frame && !self.begin_next_frame()? {
-                return Ok(0);
+            if self.in_pos == self.in_len && !self.source_eof {
+                self.refill_input()?;
             }
 
-            while self.decoder.can_collect() == 0 && !self.decoder.is_finished() {
-                self.decoder
-                    .decode_blocks(&mut self.source, BlockDecodingStrategy::UptoBlocks(1))
-                    .map_err(map_frame_decoder_error)?;
-            }
-
-            if self.decoder.can_collect() > 0 {
-                let n = self.decoder.read(dst).map_err(|err| {
-                    ArchiveError::fatal(
-                        ARCHIVE_ERRNO_MISC,
-                        format!("Zstd decompression drain failed: {err}"),
-                    )
-                })?;
-                self.frame_decoded_bytes = self.frame_decoded_bytes.saturating_add(n as u64);
-
-                if self.decoder.is_finished() && self.decoder.can_collect() == 0 {
-                    self.verify_completed_frame()?;
+            let avail = &self.in_buf[self.in_pos..self.in_len];
+            if avail.is_empty() {
+                if !self.in_frame {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                let step = self
+                    .decoder
+                    .decode_step(&[], dst)
+                    .map_err(map_zstdr_decode_error)?;
+                if step.status == DecodeStatus::FrameFinished {
                     self.in_frame = false;
                 }
-                if n > 0 {
-                    return Ok(n);
+                if step.produced > 0 {
+                    return Ok(step.produced);
                 }
-            } else if self.decoder.is_finished() {
-                // Empty frame (0 bytes of payload).
-                self.verify_completed_frame()?;
-                self.in_frame = false;
+                if !self.in_frame {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_MISC,
+                    "Truncated zstd input",
+                ));
+            }
+
+            let step = self
+                .decoder
+                .decode_step(avail, dst)
+                .map_err(map_zstdr_decode_error)?;
+            self.in_pos += step.consumed;
+
+            match step.status {
+                DecodeStatus::FrameFinished => {
+                    self.in_frame = false;
+                }
+                DecodeStatus::InProgress { .. } => {
+                    if step.consumed > 0 || step.produced > 0 {
+                        self.in_frame = true;
+                    }
+                }
+            }
+
+            if step.produced > 0 {
+                return Ok(step.produced);
+            }
+
+            if step.consumed == 0 && step.status != DecodeStatus::FrameFinished {
+                if self.source_eof {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_MISC,
+                        "Truncated zstd input",
+                    ));
+                }
+                let added = self.refill_input()?;
+                if added == 0 {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_MISC,
+                        "Truncated zstd input",
+                    ));
+                }
             }
         }
     }
@@ -481,56 +476,18 @@ impl<R: Read> Read for ZstdDecoder<R> {
     }
 }
 
-/// Helper that compresses `input` into a single RFC 8878 Zstandard frame using a
-/// reusable [`FrameCompressor`], honoring the `checksum` flag.
-fn compress_frame_with_reusable(
-    compressor: &mut FrameCompressor<Cursor<Vec<u8>>, Vec<u8>, MatchGeneratorDriver>,
-    input: &mut Vec<u8>,
-    output: &mut Vec<u8>,
-    mode: ZstdCompressionMode,
-    checksum: bool,
-) -> ArchiveResult<()> {
-    compressor.set_compression_level(mode.to_ruzstd_level());
-    output.clear();
-
-    let src = std::mem::take(input);
-    let dst = std::mem::take(output);
-    compressor.set_source(Cursor::new(src));
-    compressor.set_drain(dst);
-    compressor.compress();
-
-    if let Some(cursor) = compressor.take_source() {
-        let mut reused_src = cursor.into_inner();
-        reused_src.clear();
-        *input = reused_src;
-    }
-    if let Some(mut compressed) = compressor.take_drain() {
-        if !checksum && compressed.len() >= 10 && (compressed[4] & 0x04) != 0 {
-            // Clear Content_Checksum_flag (bit 2 of FHD) and drop trailing 4-byte checksum.
-            compressed[4] &= !0x04;
-            compressed.truncate(compressed.len() - 4);
-        }
-        *output = compressed;
-        Ok(())
-    } else {
-        Err(ArchiveError::fatal(
-            ARCHIVE_ERRNO_MISC,
-            "Internal error finalizing zstd frame",
-        ))
-    }
-}
-
 /// Reusable streaming Zstandard frame encoder over any [`std::io::Write`].
 ///
-/// Emits complete RFC 8878 Zstandard frames in bounded chunks to guarantee O(1)
-/// memory consumption even on multi-gigabyte streams. Suitable for ZIP method 93,
-/// 7zip, and standalone compression.
+/// Emits complete RFC 8878 Zstandard frames in bounded O(1) memory even on
+/// multi-gigabyte streams. Suitable for ZIP method 93, 7zip, and standalone
+/// compression.
 pub struct ZstdEncoder<W: Write> {
     writer: Option<W>,
     options: ZstdEncoderOptions,
-    compressor: FrameCompressor<Cursor<Vec<u8>>, Vec<u8>, MatchGeneratorDriver>,
-    frame_input: Vec<u8>,
-    compressed_scratch: Vec<u8>,
+    encoder: Option<Encoder>,
+    out_buf: Vec<u8>,
+    cur_frame_in: usize,
+    raw_buf: Vec<u8>,
     wrote_any_frame: bool,
     finished: bool,
 }
@@ -539,12 +496,15 @@ impl<W: Write> ZstdEncoder<W> {
     /// Create a streaming Zstandard encoder with default options (`level = 3`, `checksum = true`).
     pub fn new(writer: W) -> Self {
         let options = ZstdEncoderOptions::default();
+        let encoder = make_zstdr_encoder(options.level, options.checksum, 0, 0)
+            .expect("default zstdr encoder");
         Self {
             writer: Some(writer),
-            compressor: FrameCompressor::new(options.mode.to_ruzstd_level()),
             options,
-            frame_input: Vec::new(),
-            compressed_scratch: Vec::new(),
+            encoder: Some(encoder),
+            out_buf: vec![0u8; STREAM_BUF_SIZE],
+            cur_frame_in: 0,
+            raw_buf: Vec::new(),
             wrote_any_frame: false,
             finished: false,
         }
@@ -553,12 +513,22 @@ impl<W: Write> ZstdEncoder<W> {
     /// Create a streaming Zstandard encoder with custom [`ZstdEncoderOptions`].
     pub fn with_options(writer: W, options: ZstdEncoderOptions) -> ArchiveResult<Self> {
         options.validate()?;
+        let encoder = if options.mode == ZstdCompressionMode::Fastest {
+            Some(make_zstdr_encoder(options.level, options.checksum, 0, 0)?)
+        } else {
+            None
+        };
         Ok(Self {
             writer: Some(writer),
-            compressor: FrameCompressor::new(options.mode.to_ruzstd_level()),
             options,
-            frame_input: Vec::new(),
-            compressed_scratch: Vec::new(),
+            encoder,
+            out_buf: if options.mode == ZstdCompressionMode::Fastest {
+                vec![0u8; STREAM_BUF_SIZE]
+            } else {
+                Vec::new()
+            },
+            cur_frame_in: 0,
+            raw_buf: Vec::new(),
             wrote_any_frame: false,
             finished: false,
         })
@@ -576,26 +546,86 @@ impl<W: Write> ZstdEncoder<W> {
         self.writer.as_mut()
     }
 
-    fn emit_current_frame(&mut self) -> ArchiveResult<()> {
-        compress_frame_with_reusable(
-            &mut self.compressor,
-            &mut self.frame_input,
-            &mut self.compressed_scratch,
-            self.options.mode,
-            self.options.checksum,
-        )?;
+    fn finish_active_frame(&mut self) -> ArchiveResult<()> {
         let writer = self
             .writer
             .as_mut()
             .ok_or_else(|| ArchiveError::programmer("ZstdEncoder already finished"))?;
-        writer.write_all(&self.compressed_scratch).map_err(|err| {
-            ArchiveError::fatal(
-                ARCHIVE_ERRNO_MISC,
-                format!("Zstd output write error: {err}"),
-            )
-        })?;
-        self.compressed_scratch.clear();
-        self.wrote_any_frame = true;
+
+        if let Some(encoder) = self.encoder.as_mut() {
+            loop {
+                let step = encoder
+                    .encode_step(&[], &mut self.out_buf, EndDirective::End)
+                    .map_err(map_zstdr_encode_error)?;
+                if step.produced > 0 {
+                    writer
+                        .write_all(&self.out_buf[..step.produced])
+                        .map_err(|err| {
+                            ArchiveError::fatal(
+                                ARCHIVE_ERRNO_MISC,
+                                format!("Zstd output write error: {err}"),
+                            )
+                        })?;
+                }
+                if step.status == EncodeStatus::FrameFinished {
+                    break;
+                }
+            }
+            encoder
+                .reset(ResetDirective::Session)
+                .map_err(map_zstdr_encode_error)?;
+            self.cur_frame_in = 0;
+            self.wrote_any_frame = true;
+        } else {
+            write_uncompressed_zstd_frame(writer, &self.raw_buf, self.options.checksum)?;
+            self.raw_buf.clear();
+            self.cur_frame_in = 0;
+            self.wrote_any_frame = true;
+        }
+        Ok(())
+    }
+
+    fn feed_bytes(&mut self, mut data: &[u8]) -> ArchiveResult<()> {
+        let limit = self.options.effective_frame_bytes();
+        while !data.is_empty() {
+            let space = limit.saturating_sub(self.cur_frame_in);
+            if space == 0 {
+                self.finish_active_frame()?;
+                continue;
+            }
+            let take = data.len().min(space);
+            let chunk = &data[..take];
+            if let Some(encoder) = self.encoder.as_mut() {
+                let writer = self
+                    .writer
+                    .as_mut()
+                    .ok_or_else(|| ArchiveError::programmer("ZstdEncoder already finished"))?;
+                let mut pos = 0usize;
+                while pos < chunk.len() {
+                    let step = encoder
+                        .encode_step(&chunk[pos..], &mut self.out_buf, EndDirective::Continue)
+                        .map_err(map_zstdr_encode_error)?;
+                    pos += step.consumed;
+                    if step.produced > 0 {
+                        writer
+                            .write_all(&self.out_buf[..step.produced])
+                            .map_err(|err| {
+                                ArchiveError::fatal(
+                                    ARCHIVE_ERRNO_MISC,
+                                    format!("Zstd output write error: {err}"),
+                                )
+                            })?;
+                    }
+                }
+            } else {
+                self.raw_buf.extend_from_slice(chunk);
+            }
+            self.cur_frame_in += take;
+            data = &data[take..];
+            if self.cur_frame_in >= limit {
+                self.finish_active_frame()?;
+            }
+        }
         Ok(())
     }
 
@@ -604,8 +634,8 @@ impl<W: Write> ZstdEncoder<W> {
         if self.finished {
             return Ok(());
         }
-        if !self.frame_input.is_empty() {
-            self.emit_current_frame()?;
+        if self.cur_frame_in > 0 {
+            self.finish_active_frame()?;
         }
         if let Some(writer) = self.writer.as_mut() {
             writer.flush().map_err(|err| {
@@ -622,8 +652,8 @@ impl<W: Write> ZstdEncoder<W> {
     /// valid frame if no bytes were written), and return the inner writer.
     pub fn finish(mut self) -> ArchiveResult<W> {
         if !self.finished {
-            if !self.frame_input.is_empty() || !self.wrote_any_frame {
-                self.emit_current_frame()?;
+            if self.cur_frame_in > 0 || !self.wrote_any_frame {
+                self.finish_active_frame()?;
             }
             if let Some(writer) = self.writer.as_mut() {
                 writer.flush().map_err(|err| {
@@ -649,21 +679,7 @@ impl<W: Write> Write for ZstdEncoder<W> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let limit = self.options.effective_frame_bytes();
-        let mut remaining = buf;
-        while !remaining.is_empty() {
-            let space = limit.saturating_sub(self.frame_input.len());
-            if space == 0 {
-                self.emit_current_frame().map_err(io::Error::from)?;
-                continue;
-            }
-            let take = remaining.len().min(space);
-            self.frame_input.extend_from_slice(&remaining[..take]);
-            remaining = &remaining[take..];
-            if self.frame_input.len() >= limit {
-                self.emit_current_frame().map_err(io::Error::from)?;
-            }
-        }
+        self.feed_bytes(buf).map_err(io::Error::from)?;
         Ok(buf.len())
     }
 
@@ -818,21 +834,25 @@ impl ReadFilterBidder for ZstdReadBidder {
 
 /// Streaming Zstandard read filter layer (`ARCHIVE_FILTER_ZSTD`).
 pub struct ZstdReadFilter<'a> {
-    decoder: ZstdDecoder<Box<FilterNode<'a>>>,
+    upstream: Box<FilterNode<'a>>,
+    decoder: Decoder,
+    in_frame: bool,
+    eof: bool,
 }
 
 impl<'a> ZstdReadFilter<'a> {
     /// Wrap an upstream [`FilterNode`] in a streaming Zstandard decompressor.
     pub fn new(upstream: Box<FilterNode<'a>>) -> Self {
-        Self {
-            decoder: ZstdDecoder::new(upstream),
-        }
+        Self::with_max_window_size(upstream, ZSTD_DEFAULT_MAX_WINDOW_SIZE)
     }
 
     /// Wrap an upstream [`FilterNode`] with an explicit maximum window size bound.
     pub fn with_max_window_size(upstream: Box<FilterNode<'a>>, max_window_size: u64) -> Self {
         Self {
-            decoder: ZstdDecoder::with_max_window_size(upstream, max_window_size),
+            upstream,
+            decoder: make_zstdr_decoder(max_window_size),
+            in_frame: false,
+            eof: false,
         }
     }
 }
@@ -849,11 +869,79 @@ impl ReadFilter for ZstdReadFilter<'_> {
     }
 
     fn read(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
-        self.decoder.read_archive(dst)
+        if dst.is_empty() || self.eof {
+            return Ok(0);
+        }
+
+        let mut written = 0usize;
+        let mut min_peek = 1usize;
+
+        while written < dst.len() && !self.eof {
+            let avail = self.upstream.peek(min_peek)?;
+            let avail_len = avail.len();
+            let hit_upstream_eof = avail_len < min_peek;
+
+            if avail.is_empty() {
+                if !self.in_frame {
+                    self.eof = true;
+                    break;
+                }
+                let step = self
+                    .decoder
+                    .decode_step(&[], &mut dst[written..])
+                    .map_err(map_zstdr_decode_error)?;
+                written += step.produced;
+                if step.status == DecodeStatus::FrameFinished {
+                    self.in_frame = false;
+                    self.eof = true;
+                    break;
+                }
+                if step.produced == 0 {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_MISC,
+                        "Truncated zstd input",
+                    ));
+                }
+                continue;
+            }
+
+            let step = self
+                .decoder
+                .decode_step(avail, &mut dst[written..])
+                .map_err(map_zstdr_decode_error)?;
+
+            if step.consumed > 0 {
+                self.upstream.consume(step.consumed as u64)?;
+                min_peek = 1;
+            }
+            written += step.produced;
+
+            match step.status {
+                DecodeStatus::FrameFinished => {
+                    self.in_frame = false;
+                }
+                DecodeStatus::InProgress { .. } => {
+                    if step.consumed > 0 || step.produced > 0 {
+                        self.in_frame = true;
+                    } else if written > 0 {
+                        break;
+                    } else if hit_upstream_eof {
+                        return Err(ArchiveError::fatal(
+                            ARCHIVE_ERRNO_MISC,
+                            "Truncated zstd input",
+                        ));
+                    } else {
+                        min_peek = avail_len.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        Ok(written)
     }
 
     fn close(&mut self) -> ArchiveResult<()> {
-        self.decoder.get_mut().close()
+        self.upstream.close()
     }
 }
 
@@ -926,6 +1014,13 @@ fn parse_size_option(value: Option<&str>) -> Option<usize> {
 /// - `min-frame-out` / `min-frame-size`: minimum output bytes before `frame-per-file` splits
 /// - `max-frame-in` / `max-frame-size`: maximum uncompressed bytes per frame (`>= 1024`)
 /// - `max-frame-out`: target maximum compressed bytes per frame (`>= 1024`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Running,
+    Finishing,
+    Resetting,
+}
+
 pub struct ZstdWriteFilter {
     compression_level: i32,
     checksum: bool,
@@ -936,13 +1031,15 @@ pub struct ZstdWriteFilter {
     max_frame_in: usize,
     min_frame_out: usize,
     max_frame_out: usize,
-    mode: ZstdCompressionMode,
     opened: bool,
     finished: bool,
     wrote_any_frame: bool,
-    compressor: FrameCompressor<Cursor<Vec<u8>>, Vec<u8>, MatchGeneratorDriver>,
-    frame_input: Vec<u8>,
-    compressed_scratch: Vec<u8>,
+    state: WriteState,
+    cur_frame_in: usize,
+    cur_frame_out: usize,
+    encoder: Option<Encoder>,
+    out_buf: Vec<u8>,
+    out_pos: usize,
 }
 
 impl Default for ZstdWriteFilter {
@@ -965,13 +1062,15 @@ impl ZstdWriteFilter {
             max_frame_in: usize::MAX,
             min_frame_out: 0,
             max_frame_out: usize::MAX,
-            mode: ZstdCompressionMode::Fastest,
             opened: false,
             finished: false,
             wrote_any_frame: false,
-            compressor: FrameCompressor::new(CompressionLevel::Fastest),
-            frame_input: Vec::new(),
-            compressed_scratch: Vec::new(),
+            state: WriteState::Running,
+            cur_frame_in: 0,
+            cur_frame_out: 0,
+            encoder: None,
+            out_buf: Vec::new(),
+            out_pos: 0,
         }
     }
 
@@ -1005,34 +1104,78 @@ impl ZstdWriteFilter {
         self.frame_per_file
     }
 
-    /// Effective per-frame uncompressed byte limit, bounded for O(1) memory.
-    #[inline]
-    fn effective_frame_input_limit(&self) -> usize {
-        let base = if self.max_frame_in == usize::MAX {
-            DEFAULT_STREAM_FRAME_BYTES
-        } else {
-            self.max_frame_in.min(MAX_BUFFERED_FRAME_BYTES)
-        };
-        let out_bound = if self.max_frame_out == usize::MAX {
-            base
-        } else {
-            self.max_frame_out.min(MAX_BUFFERED_FRAME_BYTES)
-        };
-        base.min(out_bound).max(1)
-    }
+    fn drive_compressor(
+        &mut self,
+        next: &mut dyn WriteSink,
+        flush: bool,
+        src: &[u8],
+    ) -> ArchiveResult<()> {
+        let mut in_pos = 0usize;
+        let encoder = self
+            .encoder
+            .as_mut()
+            .ok_or_else(|| ArchiveError::programmer("zstd write filter is not open"))?;
 
-    fn emit_frame(&mut self, next: &mut dyn WriteSink) -> ArchiveResult<()> {
-        compress_frame_with_reusable(
-            &mut self.compressor,
-            &mut self.frame_input,
-            &mut self.compressed_scratch,
-            self.mode,
-            self.checksum,
-        )?;
-        next.write_all(&self.compressed_scratch)?;
-        self.compressed_scratch.clear();
-        self.wrote_any_frame = true;
-        Ok(())
+        loop {
+            match self.state {
+                WriteState::Running => {
+                    if in_pos == src.len() {
+                        if flush && self.out_pos > 0 {
+                            next.write_all(&self.out_buf[..self.out_pos])?;
+                            self.out_pos = 0;
+                        }
+                        return Ok(());
+                    }
+                    let slice = if self.max_frame_in < usize::MAX {
+                        let rem = self.max_frame_in.saturating_sub(self.cur_frame_in);
+                        let end = in_pos + (src.len() - in_pos).min(rem);
+                        &src[in_pos..end]
+                    } else {
+                        &src[in_pos..]
+                    };
+                    let step = encoder
+                        .encode_step(
+                            slice,
+                            &mut self.out_buf[self.out_pos..],
+                            EndDirective::Continue,
+                        )
+                        .map_err(map_zstdr_encode_error)?;
+                    in_pos += step.consumed;
+                    self.out_pos += step.produced;
+                    self.cur_frame_in = self.cur_frame_in.saturating_add(step.consumed);
+                    self.cur_frame_out = self.cur_frame_out.saturating_add(step.produced);
+                    if self.cur_frame_in >= self.max_frame_in
+                        || self.cur_frame_out >= self.max_frame_out
+                    {
+                        self.state = WriteState::Finishing;
+                    }
+                }
+                WriteState::Finishing => {
+                    let step = encoder
+                        .encode_step(&[], &mut self.out_buf[self.out_pos..], EndDirective::End)
+                        .map_err(map_zstdr_encode_error)?;
+                    self.out_pos += step.produced;
+                    self.cur_frame_out = self.cur_frame_out.saturating_add(step.produced);
+                    if step.status == EncodeStatus::FrameFinished {
+                        self.wrote_any_frame = true;
+                        self.state = WriteState::Resetting;
+                    }
+                }
+                WriteState::Resetting => {
+                    encoder
+                        .reset(ResetDirective::Session)
+                        .map_err(map_zstdr_encode_error)?;
+                    self.cur_frame_in = 0;
+                    self.cur_frame_out = 0;
+                    self.state = WriteState::Running;
+                }
+            }
+
+            if self.out_pos == self.out_buf.len() || (flush && self.out_pos > 0) {
+                next.write_all(&self.out_buf[..self.out_pos])?;
+                self.out_pos = 0;
+            }
+        }
     }
 }
 
@@ -1170,8 +1313,19 @@ impl WriteFilter for ZstdWriteFilter {
     }
 
     fn open(&mut self, _next: &mut dyn WriteSink) -> ArchiveResult<()> {
-        self.frame_input.clear();
-        self.compressed_scratch.clear();
+        self.encoder = Some(make_zstdr_encoder(
+            self.compression_level,
+            self.checksum,
+            self.threads,
+            self.long_distance,
+        )?);
+        if self.out_buf.len() != STREAM_BUF_SIZE {
+            self.out_buf.resize(STREAM_BUF_SIZE, 0);
+        }
+        self.out_pos = 0;
+        self.cur_frame_in = 0;
+        self.cur_frame_out = 0;
+        self.state = WriteState::Running;
         self.wrote_any_frame = false;
         self.finished = false;
         self.opened = true;
@@ -1185,50 +1339,21 @@ impl WriteFilter for ZstdWriteFilter {
         if data.is_empty() {
             return Ok(());
         }
-
-        let limit = self.effective_frame_input_limit();
-        let mut remaining = data;
-        while !remaining.is_empty() {
-            let space = limit.saturating_sub(self.frame_input.len());
-            if space == 0 {
-                self.emit_frame(next)?;
-                continue;
-            }
-            let take = remaining.len().min(space);
-            self.frame_input.extend_from_slice(&remaining[..take]);
-            remaining = &remaining[take..];
-            if self.frame_input.len() >= limit {
-                self.emit_frame(next)?;
-            }
-        }
-        Ok(())
+        self.drive_compressor(next, false, data)
     }
 
     fn flush(&mut self, next: &mut dyn WriteSink) -> ArchiveResult<()> {
         if !self.opened || self.finished {
             return Ok(());
         }
-        if self.frame_per_file && self.frame_input.len() > self.min_frame_in {
-            if self.min_frame_out == 0 {
-                self.emit_frame(next)?;
-            } else {
-                // Only split the frame if the compressed output exceeds min_frame_out.
-                let mut probe_in = self.frame_input.clone();
-                let mut probe_out = Vec::new();
-                compress_frame_with_reusable(
-                    &mut self.compressor,
-                    &mut probe_in,
-                    &mut probe_out,
-                    self.mode,
-                    self.checksum,
-                )?;
-                if probe_out.len() > self.min_frame_out {
-                    self.frame_input.clear();
-                    next.write_all(&probe_out)?;
-                    self.wrote_any_frame = true;
-                }
-            }
+        if self.frame_per_file
+            && self.state == WriteState::Running
+            && self.cur_frame_in > self.min_frame_in
+            && (self.min_frame_out == 0 || self.cur_frame_out > self.min_frame_out)
+        {
+            self.state = WriteState::Finishing;
         }
+        self.drive_compressor(next, true, &[])?;
         next.flush()
     }
 
@@ -1237,9 +1362,11 @@ impl WriteFilter for ZstdWriteFilter {
             return Err(ArchiveError::programmer("zstd write filter was not opened"));
         }
         if !self.finished {
-            if !self.frame_input.is_empty() || !self.wrote_any_frame {
-                self.emit_frame(next)?;
+            if self.state == WriteState::Running && (self.cur_frame_in > 0 || !self.wrote_any_frame)
+            {
+                self.state = WriteState::Finishing;
             }
+            self.drive_compressor(next, true, &[])?;
             self.finished = true;
         }
         Ok(())
