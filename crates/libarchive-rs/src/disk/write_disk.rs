@@ -1573,6 +1573,7 @@ impl ArchiveWriteDisk {
                 return Ok(());
             }
             if let Ok(st) = fstat(&dir_fd) {
+                #[allow(clippy::useless_conversion)]
                 let existing_mode = u32::from(st.st_mode);
                 if (self.mode & 0o7777) != (existing_mode & 0o7777)
                     && self.todo.has(TodoFlags::MODE_FORCE)
@@ -1755,6 +1756,7 @@ impl ArchiveWriteDisk {
                 };
             } else {
                 // Directory in the way of a directory: keep it and defer permission/time fixup.
+                #[allow(clippy::useless_conversion)]
                 let existing_mode = u32::from(existing.st_mode);
                 if (self.mode & 0o7777) != (existing_mode & 0o7777)
                     && self.todo.has(TodoFlags::MODE_FORCE)
@@ -2083,6 +2085,7 @@ impl ArchiveWriteDisk {
         // Determine sparse block size if ARCHIVE_EXTRACT_SPARSE is requested.
         let block_size: i64 = if self.flags.contains(ExtractFlags::SPARSE) {
             let st = self.lazy_stat()?;
+            #[allow(clippy::useless_conversion)]
             let blk = i64::from(st.st_blksize);
             if blk > 0 {
                 blk

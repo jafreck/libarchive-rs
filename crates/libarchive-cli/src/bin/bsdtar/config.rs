@@ -366,6 +366,7 @@ impl Bsdtar {
                 | ExtractFlags::MAC_METADATA;
         }
 
+        #[allow(unused_mut)]
         let mut readdisk_flags = ReadDiskFlags::MAC_COPYFILE;
         #[cfg(target_os = "macos")]
         {

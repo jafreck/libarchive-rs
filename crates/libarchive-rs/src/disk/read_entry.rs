@@ -1348,10 +1348,12 @@ mod tests {
         match xattr::set(&file_path, attr_bin, bin_val) {
             Ok(()) => {}
             Err(err)
-                if matches!(
-                    err.raw_os_error().map(Errno::from_raw_os_error),
-                    Some(Errno::NOTSUP | Errno::OPNOTSUPP | Errno::NOSYS)
-                ) =>
+                if err
+                    .raw_os_error()
+                    .map(Errno::from_raw_os_error)
+                    .is_some_and(|e| {
+                        e == Errno::NOTSUP || e == Errno::OPNOTSUPP || e == Errno::NOSYS
+                    }) =>
             {
                 return;
             }
@@ -1538,6 +1540,7 @@ mod tests {
         let file_path = dir.join("flagged.txt");
         fs::write(&file_path, b"flags").unwrap();
 
+        #[allow(unused_mut)]
         let mut st = stat_entry(None, file_path.as_os_str(), false).unwrap();
 
         #[cfg(any(

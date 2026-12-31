@@ -44,7 +44,9 @@ pub fn get_umask() -> u32 {
     let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old = rustix::process::umask(Mode::empty());
     let _ = rustix::process::umask(old);
-    u32::from(old.bits()) & UMASK_BITS
+    #[allow(clippy::useless_conversion)]
+    let bits = u32::from(old.bits());
+    bits & UMASK_BITS
 }
 
 /// Set the process umask to `mask` (masked to `0o777`) and return the previous
@@ -53,7 +55,9 @@ pub fn set_umask(mask: u32) -> u32 {
     let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let new_mode = Mode::from_bits_truncate((mask & UMASK_BITS) as RawMode);
     let old = rustix::process::umask(new_mode);
-    u32::from(old.bits()) & UMASK_BITS
+    #[allow(clippy::useless_conversion)]
+    let bits = u32::from(old.bits());
+    bits & UMASK_BITS
 }
 
 /// RAII guard that temporarily changes the process umask and restores the
