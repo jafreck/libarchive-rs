@@ -541,15 +541,15 @@ checksum = "aa76918995d776d9dd34d371030be228d021137449771493d56e29f77e4148ac"
 
 [[package]]
 name = "zstdr"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a37e93fbdd3d466d4e50107efdd833058ad68cb280ff6ee091bd2821d2b3b249"
+checksum = "6dfd1d313107a5545a52770a225722739a5b13c3e3242f11a3d4d7fd6eefbc30"
 dependencies = [
  "zstdr-accel",
 ]
 
 [[package]]
 name = "zstdr-accel"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3c341c13f102aea9af9cf0e8cb58b51a338233e30c5240f511307996d9a8897"
+checksum = "17fc66befd0f5045e6c10aa5d001607940eb77217d794c610e3b70e7384822ac"
