@@ -834,9 +834,8 @@ extern "C" fn rust_disk_create(
             eh = fnv1a_u64(eh, u64::from(ftype));
         }
         if ftype == AE_IFREG {
-            while let Some((chunk, _off)) = disk
-                .read_data_block()
-                .expect("disk_create read_data_block")
+            while let Some((chunk, _off)) =
+                disk.read_data_block().expect("disk_create read_data_block")
             {
                 if !chunk.is_empty() {
                     writer
@@ -851,9 +850,7 @@ extern "C" fn rust_disk_create(
                 }
             }
         }
-        writer
-            .finish_entry()
-            .expect("disk_create finish_entry");
+        writer.finish_entry().expect("disk_create finish_entry");
         if verify != 0 {
             fold_xor ^= eh;
         }

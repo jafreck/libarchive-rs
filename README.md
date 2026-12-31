@@ -91,7 +91,33 @@ Correctness was verified against a live C `libarchive 3.8.12` differential oracl
 ## Benchmarks
 
 <!-- BENCHMARKS:START -->
-*(Run `python3 benchmarks/run.py --suite all --update-docs` to regenerate.)*
+A unified native harness ([`benchmarks/`](benchmarks/README.md)) compares **`libarchive-pure`** (`cargo --release`) directly against pinned C **libarchive 3.8.12** (CMake `Release`, `-O3 -DNDEBUG`) across 4 interleaved rounds (20 samples/workload, Apple M2 Max, `rustc 1.100.1` vs `Apple clang version 21.0.0`).
+
+| Workload | Write (`C` → `Rust`) | Write vs. C | Read (`C` → `Rust`) | Read vs. C |
+| --- | ---: | --- | ---: | --- |
+| `tar` PAX (64 MiB stream) | 37.58 GiB/s → 39.58 GiB/s | **1.05× faster** | 52.06 GiB/s → 52.98 GiB/s | **1.02× faster** |
+| `tar` PAX (20k small files) | 326 MiB/s → 507 MiB/s | **1.56× faster** | 1.22 GiB/s → 1.31 GiB/s | **1.07× faster** |
+| `tar.gz` (20.3 MiB source, L6) | 55.0 MiB/s → 110 MiB/s | **2.00× faster** | 811 MiB/s → 690 MiB/s | 1.18× slower |
+| `tar.zst` (20.3 MiB source, L3) | 537 MiB/s → 303 MiB/s | 1.78× slower | 1.30 GiB/s → 787 MiB/s | 1.69× slower |
+| `tar.zst` multithreaded (64 MiB, 8T) | 2.50 GiB/s → 1.34 GiB/s | 1.87× slower | — | — |
+| `tar.xz` (3.7 MiB C source, L6) | 6.2 MiB/s → 4.6 MiB/s | 1.34× slower | 158 MiB/s → 121 MiB/s | 1.31× slower |
+| `tar.bz2` (3.7 MiB C source, L9) | 19.5 MiB/s → 13.7 MiB/s | 1.42× slower | 72.9 MiB/s → 64.4 MiB/s | 1.13× slower |
+| `tar.lz4` (20.3 MiB source) | 802 MiB/s → 780 MiB/s | 1.03× slower | 2.33 GiB/s → 1.87 GiB/s | 1.25× slower |
+| `zip` deflate (20.3 MiB source) | 59.3 MiB/s → 104 MiB/s | **1.75× faster** | 581 MiB/s → 560 MiB/s | 1.04× slower |
+| `zip` zstd (20.3 MiB source) | 110 MiB/s → 190 MiB/s | **1.72× faster** | 822 MiB/s → 772 MiB/s | 1.06× slower |
+| `zip` AES-256 (3.7 MiB C source) | 18.7 MiB/s → 45.0 MiB/s | **2.40× faster** | 26.8 MiB/s → 71.1 MiB/s | **2.66× faster** |
+| `7z` LZMA2 (3.7 MiB C source) | 6.2 MiB/s → 4.7 MiB/s | 1.30× slower | 185 MiB/s → 161 MiB/s | 1.15× slower |
+| Disk `.tar.gz` (1,638 files) | 43.3 MiB/s → 74.5 MiB/s | **1.72× faster** | 95.1 MiB/s → 110 MiB/s | **1.15× faster** |
+| Disk `.tar.zst` (1,638 files) | 256 MiB/s → 137 MiB/s | 1.87× slower | 106 MiB/s → 117 MiB/s | **1.10× faster** |
+
+- **Full drill-down:** See **[`benchmarks/RESULTS.md`](benchmarks/RESULTS.md)** for all workloads, compression ratios, incompressible fast-paths, 16 KiB chunked streaming, selective ZIP extraction, 1/4/8T scaling, isolated peak RSS, 95% confidence intervals, and extended legacy/subsystem benchmarks.
+- **Codec stack:** C links native C/ASM libraries (`zlib`, `libzstd`, `liblzma`, `liblz4`, `bz2lib`), while `libarchive-pure` uses zero-FFI native Rust crates (`zlib-rs`, `zstdr`, `lzma-rust2`, `lz4_flex`, `crabz2`). All **parity checks pass**, including in-process C decoding of every Rust-written archive.
+- **Regenerate locally:**
+
+```sh
+python3 benchmarks/run.py --setup-baseline --build-only
+python3 benchmarks/run.py --suite all --update-docs
+```
 <!-- BENCHMARKS:END -->
 
 ## License
