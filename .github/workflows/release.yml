@@ -53,8 +53,31 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Check crates.io publication status
+        id: check
+        run: |
+          VERSION=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          PENDING=""
+          for crate in libarchive-pure libarchive-cli; do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" -A "libarchive-rs-release-workflow" "https://crates.io/api/v1/crates/${crate}/${VERSION}")
+            if [ "${CODE}" = "200" ]; then
+              echo "${crate} v${VERSION} is already published on crates.io"
+            else
+              echo "${crate} v${VERSION} is not yet published (HTTP ${CODE})"
+              PENDING="${PENDING} ${crate}"
+            fi
+          done
+          PENDING=$(echo "${PENDING}" | xargs)
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "pending=${PENDING}" >> "${GITHUB_OUTPUT}"
+          if [ -n "${PENDING}" ]; then
+            echo "needs_publish=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "needs_publish=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Authenticate with crates.io (Trusted Publishing)
-        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
+        if: ${{ (github.event_name == 'push' || inputs.dry_run == false) && steps.check.outputs.needs_publish == 'true' }}
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
@@ -64,8 +87,14 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
             cargo publish --workspace --locked --dry-run
-          else
+          elif [ "${{ steps.check.outputs.needs_publish }}" != "true" ]; then
+            echo "All workspace crates are already published at v${{ steps.check.outputs.version }}; skipping crates.io upload."
+          elif [ "${{ steps.check.outputs.pending }}" = "libarchive-pure libarchive-cli" ]; then
             cargo publish --workspace --locked
+          else
+            for crate in ${{ steps.check.outputs.pending }}; do
+              cargo publish -p "${crate}" --locked
+            done
           fi
 
   build-binaries:
@@ -105,7 +134,11 @@ jobs:
           done
           cp LICENSE README.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          else
+            shasum -a 256 "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256"
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: binaries-${{ matrix.target }}
