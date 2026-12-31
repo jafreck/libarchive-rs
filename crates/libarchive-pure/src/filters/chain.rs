@@ -246,7 +246,15 @@ impl<'a> FilterNode<'a> {
         guard: Option<RatioGuard>,
     ) -> Self {
         let max_peek = limits.max_peek_bytes.max(1);
-        let chunk = limits.read_chunk_size.max(1).min(max_peek);
+        let preferred = if limits.read_chunk_size == crate::filters::traits::DEFAULT_READ_CHUNK_SIZE
+        {
+            filter
+                .preferred_chunk_size()
+                .unwrap_or(limits.read_chunk_size)
+        } else {
+            limits.read_chunk_size
+        };
+        let chunk = preferred.max(1).min(max_peek);
         Self {
             filter,
             buf: Vec::new(),
@@ -647,12 +655,17 @@ impl ReadStream for FilterNode<'_> {
 
         if self.head == self.tail && self.guard.is_none() {
             if let Some(rem_len) = self.filter.as_remaining_slice().map(<[u8]>::len) {
+                let slice_cap =
+                    if self.read_chunk_size >= crate::filters::traits::DEFAULT_READ_CHUNK_SIZE {
+                        self.read_chunk_size.max(256 * 1024)
+                    } else {
+                        self.read_chunk_size
+                    };
+                let cap = min.max(slice_cap).min(self.max_peek_bytes);
                 if rem_len == 0 {
                     self.eof = true;
                 } else {
-                    let exposed = self
-                        .position
-                        .saturating_add(rem_len.min(min.max(self.read_chunk_size)) as u64);
+                    let exposed = self.position.saturating_add(rem_len.min(cap) as u64);
                     if exposed > self.bytes_produced {
                         self.bytes_produced = exposed;
                         self.bytes_produced_counter
@@ -660,7 +673,6 @@ impl ReadStream for FilterNode<'_> {
                     }
                 }
                 let rem = self.filter.as_remaining_slice().unwrap_or(&[]);
-                let cap = min.max(self.read_chunk_size).min(self.max_peek_bytes);
                 return Ok(&rem[..rem.len().min(cap)]);
             }
         }
