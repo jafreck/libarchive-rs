@@ -58,30 +58,14 @@ jobs:
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Publish libarchive-pure
+      - name: Publish workspace crates (libarchive-pure, libarchive-cli)
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
-            cargo publish -p libarchive-pure --locked --dry-run
+            cargo publish --workspace --locked --dry-run
           else
-            cargo publish -p libarchive-pure --locked
-          fi
-
-      - name: Wait for crates.io index propagation
-        if: ${{ github.event_name == 'push' || inputs.dry_run == false }}
-        run: sleep 20
-
-      - name: Publish libarchive-cli
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
-            # Dry-run packaging skips registry verification in case libarchive-pure
-            # is not yet published at this version on crates.io.
-            cargo package -p libarchive-cli --locked --no-verify
-          else
-            cargo publish -p libarchive-cli --locked
+            cargo publish --workspace --locked
           fi
 
   build-binaries:
