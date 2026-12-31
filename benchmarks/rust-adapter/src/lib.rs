@@ -8,7 +8,7 @@ use std::path::Path;
 use std::slice;
 use std::sync::OnceLock;
 
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     archive_version_details, archive_version_string, write_set_format_by_name, ArchiveEntry,
     ArchiveMatch, ArchiveReadDisk, ArchiveReader, ArchiveReaderExt, ArchiveStatus,
     ArchiveWriteDisk, ArchiveWriter, ExtractFlags, FilterCode, FormatCode, LinkResolver,

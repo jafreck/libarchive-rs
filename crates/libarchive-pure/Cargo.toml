@@ -1,10 +1,11 @@
 [package]
-name = "libarchive-rs"
+name = "libarchive-pure"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libarchive-pure"
 keywords.workspace = true
 categories.workspace = true
 readme = "../../README.md"

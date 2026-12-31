@@ -2281,8 +2281,8 @@ mod tests {
         assert!(err.message().contains("passphrase"));
 
         // Lazy passphrase callback invoked once across multiple entries.
-        let calls = Rc::new(Cell::new(0usize));
-        let calls_cb = Rc::clone(&calls);
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = std::sync::Arc::clone(&calls);
         let mut out = Vec::new();
         {
             let mut writer = ArchiveWriter::new();
@@ -2291,7 +2291,7 @@ mod tests {
             writer.set_options(Some("encryption=aes128")).unwrap();
             writer
                 .set_passphrase_callback(move || {
-                    calls_cb.set(calls_cb.get() + 1);
+                    calls_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Some("cb-secret".to_owned())
                 })
                 .unwrap();
@@ -2307,7 +2307,7 @@ mod tests {
             }
             writer.close().unwrap();
         }
-        assert_eq!(calls.get(), 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
 
         let decoded = read_all_zip(&out, true, None, Some("cb-secret"), 0).unwrap();
         assert_eq!(decoded.len(), 2);

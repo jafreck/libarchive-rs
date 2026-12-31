@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+documentation = "https://docs.rs/libarchive-cli"
 keywords = ["bsdtar", "bsdcpio", "bsdunzip", "bsdcat", "archive"]
 categories = ["command-line-utilities", "compression"]
 readme = "../../README.md"
@@ -27,7 +28,7 @@ name = "bsdunzip"
 path = "src/bin/bsdunzip/main.rs"
 
 [dependencies]
-libarchive-rs = { workspace = true }
+libarchive-pure = { workspace = true }
 regex = { workspace = true }
 rustix = { workspace = true, features = ["fs", "process", "stdio", "termios"] }
 uzers = { workspace = true }

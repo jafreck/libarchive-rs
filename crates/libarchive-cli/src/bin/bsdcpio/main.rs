@@ -20,8 +20,8 @@ use libarchive_cli::fe::{
     lafe_errc, lafe_getline, lafe_getprogname, lafe_readpassphrase, lafe_setprogname, lafe_warnc,
     lafe_warnc_to, LineReader, Zeroizing,
 };
-use libarchive_rs::compat::unix_to_local_with_tz;
-use libarchive_rs::compat::{
+use libarchive_pure::compat::unix_to_local_with_tz;
+use libarchive_pure::compat::{
     archive_version_details, ArchiveEntry, ArchiveMetadata, ArchiveReadDisk, ArchiveReader,
     ArchiveReaderExt, ArchiveResult, ArchiveStatus, ArchiveWriteDisk, ArchiveWriter,
     ArchiveWriterExt, ExtractFlags, LinkResolver, LocalTimeZone, AE_IFBLK, AE_IFCHR, AE_IFDIR,
@@ -118,7 +118,7 @@ struct RunHooks<'a> {
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
     rename_entry: &'a mut dyn FnMut(&mut ArchiveEntry),
-    passphrase_prompt: Option<&'a mut dyn FnMut() -> Option<String>>,
+    passphrase_prompt: Option<&'a mut (dyn FnMut() -> Option<String> + Send)>,
     extract_root: Option<&'a Path>,
 }
 
@@ -2557,7 +2557,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
-    use libarchive_rs::compat::AE_IFLNK;
+    use libarchive_pure::compat::AE_IFLNK;
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
     static CWD_LOCK: Mutex<()> = Mutex::new(());

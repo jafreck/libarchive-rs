@@ -48,9 +48,10 @@ pub use crate::core::codes::{
     ARCHIVE_READ_FORMAT_ENCRYPTION_DONT_KNOW, ARCHIVE_READ_FORMAT_ENCRYPTION_UNSUPPORTED,
 };
 pub use crate::core::error::{
-    err_combine, err_combine_code, ArchiveError, ArchiveResult, ArchiveStatus, ErrorState,
-    ARCHIVE_EOF, ARCHIVE_ERRNO_FILE_FORMAT, ARCHIVE_ERRNO_MISC, ARCHIVE_ERRNO_PROGRAMMER,
-    ARCHIVE_FAILED, ARCHIVE_FATAL, ARCHIVE_OK, ARCHIVE_RETRY, ARCHIVE_WARN,
+    err_combine, err_combine_code, ArchiveError, ArchiveResult, ArchiveStatus, ErrorKind,
+    ErrorState, ARCHIVE_EOF, ARCHIVE_ERRNO_FILE_FORMAT, ARCHIVE_ERRNO_MISC,
+    ARCHIVE_ERRNO_PROGRAMMER, ARCHIVE_FAILED, ARCHIVE_FATAL, ARCHIVE_OK, ARCHIVE_RETRY,
+    ARCHIVE_WARN,
 };
 pub use crate::core::options::OptionOutcome;
 pub use crate::core::parse_date::{

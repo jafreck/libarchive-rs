@@ -6,10 +6,9 @@
 //! `libarchive/archive_write_add_filter_xz.c` without any `unsafe` code, FFI,
 //! or external child processes.
 
-use std::cell::RefCell;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU64;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use crate::core::codes::FilterCode;
 use crate::core::error::{ArchiveError, ArchiveResult, ArchiveStatus, ARCHIVE_ERRNO_MISC};
@@ -727,11 +726,11 @@ impl ReadFilterBidder for LzmaReadBidder {
     }
 }
 
-struct SharedUpstream<'a>(Rc<RefCell<Box<FilterNode<'a>>>>);
+struct SharedUpstream<'a>(Arc<Mutex<Box<FilterNode<'a>>>>);
 
 impl Read for SharedUpstream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.0.borrow_mut().read(buf)
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).read(buf)
     }
 }
 
@@ -744,7 +743,7 @@ enum LzmaReadState<'a> {
 
 /// Streaming pure-Rust `.lzma` (LZMA_Alone) read filter.
 pub struct LzmaReadFilter<'a> {
-    upstream: Rc<RefCell<Box<FilterNode<'a>>>>,
+    upstream: Arc<Mutex<Box<FilterNode<'a>>>>,
     state: LzmaReadState<'a>,
     mem_limit_kb: u32,
 }
@@ -758,7 +757,7 @@ impl<'a> LzmaReadFilter<'a> {
     /// Wrap `upstream` in a streaming `.lzma` decompressor with an explicit memory limit in KiB.
     pub fn with_mem_limit_kb(upstream: Box<FilterNode<'a>>, mem_limit_kb: u32) -> Self {
         Self {
-            upstream: Rc::new(RefCell::new(upstream)),
+            upstream: Arc::new(Mutex::new(upstream)),
             state: LzmaReadState::Uninit,
             mem_limit_kb,
         }
@@ -788,7 +787,7 @@ impl ReadFilter for LzmaReadFilter<'_> {
         }
 
         if matches!(self.state, LzmaReadState::Uninit) {
-            let reader_src = SharedUpstream(Rc::clone(&self.upstream));
+            let reader_src = SharedUpstream(Arc::clone(&self.upstream));
             match LzmaReader::new_mem_limit(reader_src, self.mem_limit_kb, None) {
                 Ok(reader) => {
                     self.state = LzmaReadState::Active(Box::new(reader));
@@ -827,7 +826,10 @@ impl ReadFilter for LzmaReadFilter<'_> {
         if matches!(self.state, LzmaReadState::Uninit | LzmaReadState::Active(_)) {
             self.state = LzmaReadState::Eof;
         }
-        self.upstream.borrow_mut().close()
+        self.upstream
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .close()
     }
 }
 
@@ -3062,7 +3064,7 @@ mod tests {
 
     struct TrackingReadSource<'a> {
         inner: SliceReadSource<'a>,
-        closes: std::rc::Rc<std::cell::Cell<usize>>,
+        closes: Arc<std::sync::atomic::AtomicUsize>,
         close_error: Option<&'static str>,
     }
 
@@ -3072,7 +3074,8 @@ mod tests {
         }
 
         fn close(&mut self) -> ArchiveResult<()> {
-            self.closes.set(self.closes.get() + 1);
+            self.closes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if let Some(msg) = self.close_error {
                 return Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, msg));
             }
@@ -3107,11 +3110,12 @@ mod tests {
             ("lzma", FilterCode::Lzma, &lzma_wire),
             ("lzip", FilterCode::Lzip, &lzip_wire),
         ] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
             // 1. Normal full read to EOF followed by close() propagates close() + close error.
-            let closes = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let closes = Arc::new(AtomicUsize::new(0));
             let src = TrackingReadSource {
                 inner: SliceReadSource::new(wire),
-                closes: std::rc::Rc::clone(&closes),
+                closes: Arc::clone(&closes),
                 close_error: Some("close-time boom"),
             };
             let mut builder = FilterChain::builder();
@@ -3120,36 +3124,48 @@ mod tests {
             let mut decoded = Vec::new();
             chain.read_to_end(&mut decoded).unwrap();
             assert_eq!(decoded, payload, "{name} normal read");
-            assert_eq!(closes.get(), 0, "{name} not yet closed");
+            assert_eq!(closes.load(Ordering::Relaxed), 0, "{name} not yet closed");
             let err = chain.close().unwrap_err();
             assert!(
                 err.message().contains("close-time boom"),
                 "{name} close error lost: {err}"
             );
-            assert_eq!(closes.get(), 1, "{name} close must run once");
+            assert_eq!(
+                closes.load(Ordering::Relaxed),
+                1,
+                "{name} close must run once"
+            );
             // Idempotent second close
             chain.close().unwrap();
-            assert_eq!(closes.get(), 1, "{name} second close must be no-op");
+            assert_eq!(
+                closes.load(Ordering::Relaxed),
+                1,
+                "{name} second close must be no-op"
+            );
 
             // 2. Early close before draining stream propagates close().
-            let closes_early = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let closes_early = Arc::new(AtomicUsize::new(0));
             let src_early = TrackingReadSource {
                 inner: SliceReadSource::new(wire),
-                closes: std::rc::Rc::clone(&closes_early),
+                closes: Arc::clone(&closes_early),
                 close_error: None,
             };
             let mut builder_early = FilterChain::builder();
             builder_early.support_filter_by_code(code).unwrap();
             let mut chain_early = builder_early.open(Box::new(src_early)).unwrap();
             chain_early.close().unwrap();
-            assert_eq!(closes_early.get(), 1, "{name} early close");
+            assert_eq!(
+                closes_early.load(Ordering::Relaxed),
+                1,
+                "{name} early close"
+            );
 
             // 3. Truncated/failed stream followed by close() still closes upstream.
             let trunc = &wire[..wire.len() / 2];
-            let closes_err = std::rc::Rc::new(std::cell::Cell::new(0usize));
+            let closes_err = Arc::new(AtomicUsize::new(0));
             let src_err = TrackingReadSource {
                 inner: SliceReadSource::new(trunc),
-                closes: std::rc::Rc::clone(&closes_err),
+                closes: Arc::clone(&closes_err),
                 close_error: Some("post-error close"),
             };
             let mut builder_err = FilterChain::builder();
@@ -3159,7 +3175,11 @@ mod tests {
             assert!(chain_err.read_to_end(&mut tmp).is_err(), "{name} truncated");
             let close_err = chain_err.close().unwrap_err();
             assert!(close_err.message().contains("post-error close"));
-            assert_eq!(closes_err.get(), 1, "{name} close after error");
+            assert_eq!(
+                closes_err.load(Ordering::Relaxed),
+                1,
+                "{name} close after error"
+            );
         }
 
         // 4. LzmaReadFilter init failure (e.g. OOM in LzmaReader::new_mem_limit)
@@ -3170,10 +3190,10 @@ mod tests {
             64,
         )
         .unwrap();
-        let closes_oom = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let closes_oom = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let src_oom = TrackingReadSource {
             inner: SliceReadSource::new(&lzma_lvl1),
-            closes: std::rc::Rc::clone(&closes_oom),
+            closes: Arc::clone(&closes_oom),
             close_error: Some("oom upstream close"),
         };
         let node = FilterNode::from_source(Box::new(src_oom), FilterLimits::default());
@@ -3182,7 +3202,7 @@ mod tests {
         assert!(lzma_filter.read(&mut buf).is_err());
         let err = lzma_filter.close().unwrap_err();
         assert!(err.message().contains("oom upstream close"));
-        assert_eq!(closes_oom.get(), 1);
+        assert_eq!(closes_oom.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

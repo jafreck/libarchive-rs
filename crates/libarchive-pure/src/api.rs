@@ -1,13 +1,16 @@
-//! Ergonomic, idiomatic Rust streaming API over the `libarchive-rs` engine.
+//! Ergonomic, idiomatic Rust streaming API over the `libarchive-pure` engine.
 //!
 //! Provides:
 //! - [`Reader`] and [`ReaderBuilder`] for streaming archive reading with
 //!   [`Entry`] (implementing [`std::io::Read`]), [`Entries`] (implementing
-//!   [`Iterator`]), and safe TOCTOU-free [`Reader::extract_all`].
+//!   [`Iterator`]), and safe TOCTOU-free [`Reader::extract_to`] /
+//!   [`Reader::extract_all`].
 //! - [`Writer`] and [`WriterBuilder`] for streaming archive creation with
 //!   [`EntryWriter`] (implementing [`std::io::Write`]) and one-call helpers
 //!   ([`Writer::append_bytes`], [`Writer::append_entry`],
-//!   [`Writer::append_reader`], [`Writer::append_file`], [`Writer::append_dir`]).
+//!   [`Writer::append_reader`], [`Writer::append_file`], [`Writer::append_dir`],
+//!   [`Writer::append_dir_all`], [`Writer::append_symlink`],
+//!   [`Writer::append_hardlink`]).
 
 use std::fmt;
 use std::fs::File;
@@ -52,13 +55,14 @@ enum ReadFilterSpec {
 ///
 /// By default, enables all compiled-in archive formats (except `raw`) and all
 /// decompression filters.
+#[must_use = "builders do nothing unless opened via .open(), .from_bytes(), etc."]
 pub struct ReaderBuilder<'a> {
     format: ReadFormatSpec,
     filters: ReadFilterSpec,
     limits: Option<FilterLimits>,
     block_size: usize,
     passphrases: Vec<String>,
-    passphrase_cb: Option<Box<dyn FnMut() -> Option<String> + 'a>>,
+    passphrase_cb: Option<Box<dyn FnMut() -> Option<String> + Send + 'a>>,
     options: Vec<(Option<String>, String, Option<String>)>,
     raw_options: Vec<String>,
 }
@@ -147,7 +151,7 @@ impl<'a> ReaderBuilder<'a> {
     /// Register a callback invoked lazily when an encrypted archive needs a passphrase.
     pub fn passphrase_callback<F>(mut self, callback: F) -> Self
     where
-        F: FnMut() -> Option<String> + 'a,
+        F: FnMut() -> Option<String> + Send + 'a,
     {
         self.passphrase_cb = Some(Box::new(callback));
         self
@@ -271,14 +275,17 @@ impl<'a> ReaderBuilder<'a> {
     }
 
     /// Open an archive from any non-seekable [`std::io::Read`] stream.
-    pub fn from_reader<R: Read + 'a>(self, reader: R) -> ArchiveResult<Reader<'a>> {
+    pub fn from_reader<R: Read + Send + 'a>(self, reader: R) -> ArchiveResult<Reader<'a>> {
         let (mut raw, _) = self.build_unopened()?;
         raw.open_reader(reader)?;
         Ok(Reader { raw })
     }
 
     /// Open an archive from any seekable [`std::io::Read`] + [`std::io::Seek`] stream.
-    pub fn from_seekable_reader<R: Read + Seek + 'a>(self, reader: R) -> ArchiveResult<Reader<'a>> {
+    pub fn from_seekable_reader<R: Read + Seek + Send + 'a>(
+        self,
+        reader: R,
+    ) -> ArchiveResult<Reader<'a>> {
         let (mut raw, _) = self.build_unopened()?;
         raw.open_seekable_reader(reader)?;
         Ok(Reader { raw })
@@ -339,12 +346,14 @@ impl<'a> Reader<'a> {
     }
 
     /// Open an archive from any [`std::io::Read`] stream with automatic format and filter detection.
-    pub fn from_reader<R: Read + 'a>(reader: R) -> ArchiveResult<Reader<'a>> {
+    pub fn from_reader<R: Read + Send + 'a>(reader: R) -> ArchiveResult<Reader<'a>> {
         ReaderBuilder::new().from_reader(reader)
     }
 
     /// Open an archive from a seekable [`std::io::Read`] + [`std::io::Seek`] stream.
-    pub fn from_seekable_reader<R: Read + Seek + 'a>(reader: R) -> ArchiveResult<Reader<'a>> {
+    pub fn from_seekable_reader<R: Read + Seek + Send + 'a>(
+        reader: R,
+    ) -> ArchiveResult<Reader<'a>> {
         ReaderBuilder::new().from_seekable_reader(reader)
     }
 
@@ -381,9 +390,19 @@ impl<'a> Reader<'a> {
     }
 
     /// Extract all remaining archive entries safely into `dest` using
-    /// TOCTOU-free dirfd-relative POSIX operations (`*at` syscalls).
+    /// [`ExtractFlags::SECURE_DEFAULT`] (preserving permissions and timestamps
+    /// while blocking `..` traversal, symlink escapes, and absolute paths).
     ///
-    /// Consider passing [`ExtractFlags::SECURE_DEFAULT`] for hardened extraction.
+    /// For custom extraction flags, use [`Reader::extract_all`].
+    pub fn extract_to(&mut self, dest: impl AsRef<Path>) -> ArchiveResult<()> {
+        self.extract_all(dest, ExtractFlags::SECURE_DEFAULT)
+    }
+
+    /// Extract all remaining archive entries into `dest` using TOCTOU-free
+    /// dirfd-relative POSIX operations (`*at` syscalls) with explicit `flags`.
+    ///
+    /// Consider [`Reader::extract_to`] or passing [`ExtractFlags::SECURE_DEFAULT`]
+    /// for hardened extraction.
     pub fn extract_all(
         &mut self,
         dest: impl AsRef<Path>,
@@ -496,7 +515,7 @@ impl<'r, 'a> Entry<'r, 'a> {
     }
 
     /// Read the entire entry payload into a `Vec<u8>`.
-    pub fn read_to_vec(&mut self) -> ArchiveResult<Vec<u8>> {
+    pub fn read_bytes(&mut self) -> ArchiveResult<Vec<u8>> {
         let cap = self
             .entry
             .size_u64()
@@ -516,8 +535,11 @@ impl<'r, 'a> Entry<'r, 'a> {
     }
 
     /// Read the entire entry payload as a UTF-8 [`String`].
-    pub fn read_to_string(&mut self) -> ArchiveResult<String> {
-        let bytes = self.read_to_vec()?;
+    ///
+    /// Note: Named `read_string` (rather than `read_to_string`) so it never
+    /// shadows [`std::io::Read::read_to_string`].
+    pub fn read_string(&mut self) -> ArchiveResult<String> {
+        let bytes = self.read_bytes()?;
         String::from_utf8(bytes).map_err(|e| {
             ArchiveError::file_format(format!("entry payload is not valid UTF-8: {e}"))
         })
@@ -595,11 +617,12 @@ enum WriteFilterItem {
 }
 
 /// Builder for configuring and opening a streaming [`Writer`].
+#[must_use = "builders do nothing unless opened via .create(), .open_vec(), etc."]
 pub struct WriterBuilder<'a> {
     format: WriteFormatSpec,
     filters: Vec<WriteFilterItem>,
     passphrase: Option<String>,
-    passphrase_cb: Option<Box<dyn FnMut() -> Option<String> + 'a>>,
+    passphrase_cb: Option<Box<dyn FnMut() -> Option<String> + Send + 'a>>,
     options: Vec<(Option<String>, String, Option<String>)>,
     raw_options: Vec<String>,
     bytes_per_block: Option<i32>,
@@ -681,7 +704,7 @@ impl<'a> WriterBuilder<'a> {
     /// Register a callback invoked lazily to obtain the encryption passphrase.
     pub fn passphrase_callback<F>(mut self, callback: F) -> Self
     where
-        F: FnMut() -> Option<String> + 'a,
+        F: FnMut() -> Option<String> + Send + 'a,
     {
         self.passphrase_cb = Some(Box::new(callback));
         self
@@ -792,7 +815,7 @@ impl<'a> WriterBuilder<'a> {
     }
 
     /// Stream archive bytes into any [`std::io::Write`] target.
-    pub fn open_writer<W: Write + 'a>(self, writer: W) -> ArchiveResult<Writer<'a>> {
+    pub fn open_writer<W: Write + Send + 'a>(self, writer: W) -> ArchiveResult<Writer<'a>> {
         let mut raw = self.build_unopened()?;
         raw.open_writer(writer)?;
         Ok(Writer { raw })
@@ -810,6 +833,7 @@ impl<'a> WriterBuilder<'a> {
 ///
 /// Always call [`Writer::finish`] when done so that format trailers and
 /// compression footers are flushed and any final I/O error is returned.
+#[must_use = "call .finish() to flush archive trailers and surface final errors"]
 pub struct Writer<'a> {
     raw: ArchiveWriter<'a>,
 }
@@ -869,6 +893,134 @@ impl<'a> Writer<'a> {
         let entry = ArchiveEntry::new_directory(path);
         self.raw.write_header(&entry)?;
         self.raw.finish_entry()?;
+        Ok(())
+    }
+
+    /// Convenience helper to write a symbolic link entry at `path` pointing to `target`.
+    pub fn append_symlink(
+        &mut self,
+        path: impl AsRef<Path>,
+        target: impl AsRef<Path>,
+    ) -> ArchiveResult<()> {
+        let entry = ArchiveEntry::new_symlink(path, target);
+        self.raw.write_header(&entry)?;
+        self.raw.finish_entry()?;
+        Ok(())
+    }
+
+    /// Convenience helper to write a hard link entry at `path` pointing to `target`.
+    pub fn append_hardlink(
+        &mut self,
+        path: impl AsRef<Path>,
+        target: impl AsRef<Path>,
+    ) -> ArchiveResult<()> {
+        let entry = ArchiveEntry::new_hardlink(path, target);
+        self.raw.write_header(&entry)?;
+        self.raw.finish_entry()?;
+        Ok(())
+    }
+
+    /// Recursively add all files, subdirectories, and symlinks under `disk_dir`
+    /// into the archive under `archive_prefix` (preserving POSIX metadata and
+    /// streaming file payloads in constant memory without following symlinks).
+    ///
+    /// Pass `""` or `"."` as `archive_prefix` to place entries at the archive root.
+    pub fn append_dir_all(
+        &mut self,
+        archive_prefix: impl AsRef<Path>,
+        disk_dir: impl AsRef<Path>,
+    ) -> ArchiveResult<()> {
+        let prefix = archive_prefix.as_ref();
+        let disk_dir = disk_dir.as_ref();
+        let mut lookup = ReadLookupTable::new();
+        lookup.set_standard_lookup();
+
+        let normalized_prefix = if prefix == Path::new("") || prefix == Path::new(".") {
+            None
+        } else {
+            Some(prefix.to_path_buf())
+        };
+
+        if let Some(ref root_prefix) = normalized_prefix {
+            let mut root_entry = ArchiveEntry::new();
+            root_entry.set_path(root_prefix);
+            root_entry.set_sourcepath_os(disk_dir.as_os_str());
+            entry_from_file(
+                &mut root_entry,
+                None,
+                None,
+                &mut lookup,
+                &EntryFromFileOptions::default(),
+            )?;
+            self.raw.write_header(&root_entry)?;
+            self.raw.finish_entry()?;
+        }
+
+        let mut stack = vec![(disk_dir.to_path_buf(), normalized_prefix)];
+        while let Some((cur_disk, cur_archive)) = stack.pop() {
+            let mut children: Vec<_> = std::fs::read_dir(&cur_disk)?.collect::<io::Result<_>>()?;
+            children.sort_by_key(|e| e.file_name());
+
+            let mut subdirs = Vec::new();
+            for child in children {
+                let child_disk = child.path();
+                let child_name = child.file_name();
+                let child_archive = match cur_archive {
+                    Some(ref p) => p.join(&child_name),
+                    None => std::path::PathBuf::from(&child_name),
+                };
+
+                let meta = std::fs::symlink_metadata(&child_disk)?;
+                let ft = meta.file_type();
+
+                if ft.is_dir() {
+                    let mut entry = ArchiveEntry::new();
+                    entry.set_path(&child_archive);
+                    entry.set_sourcepath_os(child_disk.as_os_str());
+                    entry_from_file(
+                        &mut entry,
+                        None,
+                        None,
+                        &mut lookup,
+                        &EntryFromFileOptions::default(),
+                    )?;
+                    self.raw.write_header(&entry)?;
+                    self.raw.finish_entry()?;
+                    subdirs.push((child_disk, Some(child_archive)));
+                } else if ft.is_file() {
+                    let mut file = File::open(&child_disk)?;
+                    let mut entry = ArchiveEntry::new();
+                    entry.set_path(&child_archive);
+                    entry_from_file(
+                        &mut entry,
+                        Some(file.as_fd()),
+                        None,
+                        &mut lookup,
+                        &EntryFromFileOptions::default(),
+                    )?;
+                    self.append_reader(&entry, &mut file)?;
+                } else if ft.is_symlink() {
+                    let mut entry = ArchiveEntry::new();
+                    entry.set_path(&child_archive);
+                    entry.set_sourcepath_os(child_disk.as_os_str());
+                    entry_from_file(
+                        &mut entry,
+                        None,
+                        None,
+                        &mut lookup,
+                        &EntryFromFileOptions::default(),
+                    )?;
+                    self.raw.write_header(&entry)?;
+                    self.raw.finish_entry()?;
+                }
+            }
+
+            // Push in reverse so lexicographically earlier subdirs are visited first.
+            for sub in subdirs.into_iter().rev() {
+                stack.push(sub);
+            }
+        }
+
         Ok(())
     }
 
@@ -1050,8 +1202,7 @@ mod tests {
 
         let mut e1 = reader.next_entry().unwrap().unwrap();
         assert_eq!(e1.pathname(), Some("docs/hello.txt"));
-        let mut text = String::new();
-        e1.read_to_string().map(|s| text = s).unwrap();
+        let text = e1.read_string().unwrap();
         assert_eq!(text, "Hello ergonomic Rust!\n");
 
         let mut e2 = reader.next_entry().unwrap().unwrap();
@@ -1063,9 +1214,10 @@ mod tests {
             e2.mtime_system_time(),
             Some(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
         );
-        let mut buf = Vec::new();
-        Read::read_to_end(&mut e2, &mut buf).unwrap();
-        assert_eq!(buf, b"streamed through std::io::Write");
+        // Verify std::io::Read::read_to_string works unshadowed alongside Entry::read_string
+        let mut streamed_text = String::new();
+        e2.read_to_string(&mut streamed_text).unwrap();
+        assert_eq!(streamed_text, "streamed through std::io::Write");
 
         assert!(reader.next_entry().unwrap().is_none());
         reader.close().unwrap();
@@ -1100,9 +1252,7 @@ mod tests {
         let extract_dir = dir.join("extracted");
         std::fs::create_dir_all(&extract_dir).unwrap();
         let mut reader = Reader::open(&archive_path).unwrap();
-        reader
-            .extract_all(&extract_dir, ExtractFlags::SECURE_DEFAULT)
-            .unwrap();
+        reader.extract_to(&extract_dir).unwrap();
         reader.close().unwrap();
 
         assert_eq!(
@@ -1115,6 +1265,92 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writer_append_dir_all_and_links_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "libarchive-pure-dir-all-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("tree");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"beta").unwrap();
+        std::os::unix::fs::symlink("a.txt", src.join("link.txt")).unwrap();
+
+        let mut archive = Vec::new();
+        {
+            let mut writer = Writer::builder()
+                .format(FormatCode::TAR_PAX_RESTRICTED)
+                .open_vec(&mut archive)
+                .unwrap();
+            writer.append_dir_all("bundle", &src).unwrap();
+            writer.append_symlink("top_sym", "bundle/a.txt").unwrap();
+            writer.append_hardlink("top_hard", "bundle/a.txt").unwrap();
+            writer.finish().unwrap();
+        }
+
+        let mut reader = Reader::from_bytes(&archive).unwrap();
+        let mut seen = Vec::new();
+        while let Some(mut entry) = reader.next_entry().unwrap() {
+            let name = entry.pathname().unwrap().to_owned();
+            let ft = entry.file_type();
+            let data = if ft == FileType::Regular && !entry.hardlink_is_set() {
+                entry.read_bytes().unwrap()
+            } else {
+                Vec::new()
+            };
+            seen.push((name, ft, data));
+        }
+
+        assert!(seen
+            .iter()
+            .any(|(n, ft, d)| n == "bundle/a.txt" && *ft == FileType::Regular && d == b"alpha"));
+        assert!(seen
+            .iter()
+            .any(|(n, ft, d)| n == "bundle/sub/b.txt" && *ft == FileType::Regular && d == b"beta"));
+        assert!(seen
+            .iter()
+            .any(|(n, ft, _)| n == "bundle/link.txt" && *ft == FileType::Symlink));
+        assert!(seen
+            .iter()
+            .any(|(n, ft, _)| n == "top_sym" && *ft == FileType::Symlink));
+        assert!(seen.iter().any(|(n, _, _)| n == "top_hard"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn public_types_are_send_and_error_kind_works() {
+        fn assert_send<T: Send>() {}
+        fn assert_send_sync<T: Send + Sync>() {}
+
+        assert_send::<Reader<'static>>();
+        assert_send::<Writer<'static>>();
+        assert_send::<ReaderBuilder<'static>>();
+        assert_send::<WriterBuilder<'static>>();
+        assert_send_sync::<ArchiveEntry>();
+        assert_send_sync::<ArchiveError>();
+
+        let io_err = io::Error::new(io::ErrorKind::NotFound, "missing.tar");
+        let arch_err = ArchiveError::from(io_err);
+        assert_eq!(arch_err.kind(), crate::ErrorKind::NotFound);
+        assert!(std::error::Error::source(&arch_err).is_some());
+
+        assert_eq!(
+            ArchiveError::file_format("bad header").kind(),
+            crate::ErrorKind::InvalidFormat
+        );
+        assert_eq!(
+            ArchiveError::passphrase_required("need passphrase").kind(),
+            crate::ErrorKind::PassphraseRequired
+        );
+        assert_eq!(
+            ArchiveError::unsupported("nope").kind(),
+            crate::ErrorKind::Unsupported
+        );
     }
 
     #[test]

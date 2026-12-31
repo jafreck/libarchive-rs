@@ -17,7 +17,7 @@ use std::ffi::OsString;
 use std::io::Write;
 use std::path::Path;
 
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     ArchiveEntry, ArchiveMatch, ArchiveReader, ArchiveReaderExt, ArchiveStatus, MatchFlags,
 };
 
@@ -206,7 +206,7 @@ pub fn run_match(spec_bytes: &[u8], input: Option<&Path>) -> Result<String, Prob
                     .read_data_skip()
                     .map_err(|e| ProbeError::Archive(e.to_string()))?;
             }
-            Ok(ArchiveStatus::Retry | ArchiveStatus::Failed | ArchiveStatus::Fatal) => {
+            Ok(_) => {
                 let msg = reader
                     .error_string()
                     .unwrap_or("Failed to read archive header")
@@ -272,7 +272,7 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use libarchive_rs::compat::{write_set_format_by_name, ArchiveWriter, AE_IFREG};
+    use libarchive_pure::compat::{write_set_format_by_name, ArchiveWriter, AE_IFREG};
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

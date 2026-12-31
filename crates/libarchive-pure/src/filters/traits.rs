@@ -155,7 +155,7 @@ impl FilterLimits {
 }
 
 /// Bottom-level raw byte source feeding a read [`crate::filters::chain::FilterChain`].
-pub trait ReadSource {
+pub trait ReadSource: Send {
     /// Read up to `buf.len()` raw bytes into `buf`. Returns `Ok(0)` on EOF.
     fn read(&mut self, buf: &mut [u8]) -> ArchiveResult<usize>;
 
@@ -212,7 +212,7 @@ pub trait ReadSource {
 /// skipping, and optional random-access seeking.
 ///
 /// Mirrors libarchive's `__archive_read_filter_{ahead,consume,seek}` I/O model.
-pub trait ReadStream {
+pub trait ReadStream: Send {
     /// Peek ahead so at least `min` bytes are buffered (unless EOF is reached
     /// first), without advancing [`Self::position`].
     ///
@@ -271,7 +271,7 @@ pub trait ReadStream {
 }
 
 /// A single streaming decompression/decoding layer in a read filter pipeline.
-pub trait ReadFilter {
+pub trait ReadFilter: Send {
     /// Numeric filter code (`ARCHIVE_FILTER_*`).
     fn code(&self) -> FilterCode;
 
@@ -333,7 +333,7 @@ pub trait ReadFilter {
 /// Bidder and factory for a read filter layer.
 ///
 /// Mirrors `struct archive_read_filter_bidder_vtable` in `archive_read_private.h`.
-pub trait ReadFilterBidder {
+pub trait ReadFilterBidder: Send {
     /// Numeric filter code (`ARCHIVE_FILTER_*`).
     fn code(&self) -> FilterCode;
 
@@ -397,7 +397,7 @@ impl BlockConfig {
 }
 
 /// Downstream byte sink passed into [`WriteFilter`] stages.
-pub trait WriteSink {
+pub trait WriteSink: Send {
     /// Write all bytes in `data` to the downstream stage or output target.
     fn write_all(&mut self, data: &[u8]) -> ArchiveResult<()>;
 
@@ -457,7 +457,7 @@ pub enum WriteFilterState {
 }
 
 /// A single streaming compression/encoding layer in a write filter pipeline.
-pub trait WriteFilter {
+pub trait WriteFilter: Send {
     /// Numeric filter code (`ARCHIVE_FILTER_*`).
     fn code(&self) -> FilterCode;
 

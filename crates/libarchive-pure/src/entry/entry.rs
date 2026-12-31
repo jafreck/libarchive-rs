@@ -127,6 +127,7 @@ const AE_MSET_DIGEST_SHA512: u32 = 1 << 5;
 
 /// Typed representation of POSIX / libarchive file types (`AE_IF*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum FileType {
     /// Regular file (`AE_IFREG`).
     Regular,
@@ -195,6 +196,7 @@ impl FileType {
 
 /// Symbolic link target classification (`AE_SYMLINK_TYPE_*`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SymlinkType {
     /// Target type unspecified (`AE_SYMLINK_TYPE_UNDEFINED`).
     #[default]
@@ -229,6 +231,7 @@ impl SymlinkType {
 
 /// Cryptographic digest types stored in an [`ArchiveEntry`] (`ARCHIVE_ENTRY_DIGEST_*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum DigestType {
     /// MD5 (16 bytes).
     Md5,

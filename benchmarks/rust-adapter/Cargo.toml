@@ -10,7 +10,7 @@ publish = false
 crate-type = ["staticlib"]
 
 [dependencies]
-libarchive-rs = { path = "../../crates/libarchive-rs" }
+libarchive-pure = { path = "../../crates/libarchive-pure" }
 
 [profile.max]
 inherits = "release"

@@ -1079,7 +1079,7 @@ impl Lz4LegacyCore {
 /// Adapter letting any `W: std::io::Write` be used as a [`WriteSink`].
 struct StdWriteSink<'a, W: Write>(&'a mut W);
 
-impl<W: Write> WriteSink for StdWriteSink<'_, W> {
+impl<W: Write + Send> WriteSink for StdWriteSink<'_, W> {
     fn write_all(&mut self, data: &[u8]) -> ArchiveResult<()> {
         self.0.write_all(data).map_err(|err| {
             ArchiveError::fatal(ARCHIVE_ERRNO_MISC, format!("lz4 output write error: {err}"))
@@ -1099,7 +1099,7 @@ pub struct Lz4FrameEncoder<W: Write> {
     core: Lz4FrameCore,
 }
 
-impl<W: Write> Lz4FrameEncoder<W> {
+impl<W: Write + Send> Lz4FrameEncoder<W> {
     /// Create a streaming LZ4 frame encoder with default options.
     pub fn new(writer: W) -> Self {
         Self::with_options(writer, Lz4FrameOptions::default())
@@ -1144,7 +1144,7 @@ impl<W: Write> Lz4FrameEncoder<W> {
     }
 }
 
-impl<W: Write> Write for Lz4FrameEncoder<W> {
+impl<W: Write + Send> Write for Lz4FrameEncoder<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.ensure_open().map_err(io::Error::from)?;
         let writer = self
@@ -1174,7 +1174,7 @@ pub struct Lz4LegacyEncoder<W: Write> {
     core: Lz4LegacyCore,
 }
 
-impl<W: Write> Lz4LegacyEncoder<W> {
+impl<W: Write + Send> Lz4LegacyEncoder<W> {
     /// Create a streaming legacy LZ4 encoder with the standard 8 MiB block size.
     pub fn new(writer: W) -> Self {
         Self::with_block_size(writer, LZ4_LEGACY_BLOCK_SIZE)
@@ -1218,7 +1218,7 @@ impl<W: Write> Lz4LegacyEncoder<W> {
     }
 }
 
-impl<W: Write> Write for Lz4LegacyEncoder<W> {
+impl<W: Write + Send> Write for Lz4LegacyEncoder<W> {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         self.ensure_open().map_err(io::Error::from)?;
         let writer = self

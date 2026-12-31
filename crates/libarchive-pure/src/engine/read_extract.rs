@@ -505,7 +505,7 @@ impl<'a> ArchiveReader<'a> {
     /// (`archive_read_extract_set_progress_callback`).
     pub fn extract_set_progress_callback<F>(&mut self, callback: F)
     where
-        F: FnMut() + 'a,
+        F: FnMut() + Send + 'a,
     {
         self.extract_progress = Some(Box::new(callback));
     }
@@ -993,15 +993,15 @@ mod tests {
             },
         ];
 
-        let progress_hits = Rc::new(Cell::new(0usize));
-        let progress_hits_c = Rc::clone(&progress_hits);
+        let progress_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress_hits_c = std::sync::Arc::clone(&progress_hits);
 
         let mut reader = ArchiveReader::new();
         reader
             .register_format(Box::new(ScriptedFormat::new(entries)))
             .unwrap();
         reader.extract_set_progress_callback(move || {
-            progress_hits_c.set(progress_hits_c.get() + 1);
+            progress_hits_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         reader.open_memory(b"x").unwrap();
 
@@ -1016,7 +1016,7 @@ mod tests {
         // Entry 2: ro_dir/child.txt (2 blocks -> 2 progress ticks)
         let (e2, _) = reader.next_header().unwrap().unwrap();
         assert_eq!(reader.extract2(&e2, &mut disk).unwrap(), ArchiveStatus::Ok);
-        assert_eq!(progress_hits.get(), 2);
+        assert_eq!(progress_hits.load(std::sync::atomic::Ordering::Relaxed), 2);
 
         // Entry 3: ../escape.txt -> clamped to Warn, reader remains healthy!
         let (e3, _) = reader.next_header().unwrap().unwrap();
@@ -1027,7 +1027,7 @@ mod tests {
         // Entry 4: after_warn.txt -> extracted cleanly (implicit skip of e3's body worked!)
         let (e4, _) = reader.next_header().unwrap().unwrap();
         assert_eq!(reader.extract2(&e4, &mut disk).unwrap(), ArchiveStatus::Ok);
-        assert_eq!(progress_hits.get(), 3);
+        assert_eq!(progress_hits.load(std::sync::atomic::Ordering::Relaxed), 3);
 
         disk.close().unwrap();
 
@@ -1118,7 +1118,7 @@ mod tests {
 
         struct CountingFormat {
             step: usize,
-            read_data_calls: Rc<Cell<usize>>,
+            read_data_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         }
 
         impl ReadFormat for CountingFormat {
@@ -1170,7 +1170,8 @@ mod tests {
                 _: &mut ReadContext<'_>,
                 buf: &mut Vec<u8>,
             ) -> ArchiveResult<ReadDataStatus> {
-                self.read_data_calls.set(self.read_data_calls.get() + 1);
+                self.read_data_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 buf.clear();
                 buf.extend_from_slice(b"unexpected!!");
                 Ok(ReadDataStatus::Data {
@@ -1184,19 +1185,19 @@ mod tests {
             }
         }
 
-        let read_data_calls = Rc::new(Cell::new(0usize));
-        let progress_calls = Rc::new(Cell::new(0usize));
-        let progress_calls_c = Rc::clone(&progress_calls);
+        let read_data_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let progress_calls_c = std::sync::Arc::clone(&progress_calls);
 
         let mut reader = ArchiveReader::new();
         reader
             .register_format(Box::new(CountingFormat {
                 step: 0,
-                read_data_calls: Rc::clone(&read_data_calls),
+                read_data_calls: std::sync::Arc::clone(&read_data_calls),
             }))
             .unwrap();
         reader.extract_set_progress_callback(move || {
-            progress_calls_c.set(progress_calls_c.get() + 1);
+            progress_calls_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         reader.open_memory(b"x").unwrap();
 
@@ -1216,8 +1217,11 @@ mod tests {
         assert!(reader.next_header().unwrap().is_none());
         disk.close().unwrap();
 
-        assert_eq!(read_data_calls.get(), 0);
-        assert_eq!(progress_calls.get(), 0);
+        assert_eq!(
+            read_data_calls.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert_eq!(progress_calls.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(std::fs::read(dir.join("existing.txt")).unwrap(), b"keep-me");
         assert_eq!(std::fs::read(dir.join("hardlink.txt")).unwrap(), b"keep-me");
         assert!(dir.join("unset_size_dir").is_dir());

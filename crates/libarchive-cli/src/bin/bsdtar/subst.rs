@@ -823,7 +823,7 @@ pub fn cleanup_substitution(bsdtar: &mut Bsdtar) {
 
 #[cfg(test)]
 mod tests {
-    use libarchive_rs::compat::{ArchiveEntry, LocalTimeZone, AE_IFLNK, AE_IFREG};
+    use libarchive_pure::compat::{ArchiveEntry, LocalTimeZone, AE_IFLNK, AE_IFREG};
 
     use super::*;
     use crate::util::edit_pathname;

@@ -39,7 +39,7 @@ use rustix::io::Errno;
 ///
 /// Implemented for [`FilterChain`] so [`ReadContext`] can operate with a
 /// single lifetime parameter.
-pub trait FilterStream: ReadStream {
+pub trait FilterStream: ReadStream + Send {
     /// Total number of filter layers (including the bottom `none` source).
     fn filter_count(&self) -> usize;
 
@@ -161,11 +161,11 @@ impl fmt::Debug for SecretPassphrase {
 }
 
 /// Passphrase callback type matching `archive_passphrase_callback`.
-pub type PassphraseCallback<'a> = Box<dyn FnMut() -> Option<String> + 'a>;
+pub type PassphraseCallback<'a> = Box<dyn FnMut() -> Option<String> + Send + 'a>;
 
 /// Internal trait allowing [`ReadContext`] to access passphrases without
 /// introducing a second lifetime parameter.
-pub trait PassphraseProvider {
+pub trait PassphraseProvider: Send {
     /// Reset candidate cursor at the start of decrypting a new entry
     /// (`__archive_read_reset_passphrase`).
     fn reset_passphrase(&mut self);
@@ -217,7 +217,7 @@ impl<'a> PassphraseStore<'a> {
     /// Install a callback invoked when all queued passphrases have been tried.
     pub fn set_callback<F>(&mut self, callback: F)
     where
-        F: FnMut() -> Option<String> + 'a,
+        F: FnMut() -> Option<String> + Send + 'a,
     {
         self.callback = Some(Box::new(callback));
     }
@@ -603,7 +603,7 @@ impl Read for ReadContext<'_> {
 /// Format-specific streaming archive reader trait implemented by independent
 /// format crates (`tar`, `cpio`, `ar`, `zip`, `7zip`, `iso9660`, `mtree`,
 /// `xar`, `warc`, `rar`, `rar5`, `cab`, `lha`, `raw`, `empty`).
-pub trait ReadFormat: 'static {
+pub trait ReadFormat: Send + 'static {
     /// Canonical format module name used for option dispatch (e.g., `"tar"`,
     /// `"zip"`, `"iso9660"`).
     ///
@@ -819,7 +819,7 @@ impl FormatSlot {
 // Progress callback type for extract / extract2
 // ---------------------------------------------------------------------------
 
-pub(crate) type ProgressCallback<'a> = Box<dyn FnMut() + 'a>;
+pub(crate) type ProgressCallback<'a> = Box<dyn FnMut() + Send + 'a>;
 
 // ---------------------------------------------------------------------------
 // ArchiveReader state machine
@@ -1396,7 +1396,7 @@ impl<'a> ArchiveReader<'a> {
     /// (`archive_read_set_passphrase_callback`).
     pub fn set_passphrase_callback<F>(&mut self, callback: F) -> ArchiveResult<ArchiveStatus>
     where
-        F: FnMut() -> Option<String> + 'a,
+        F: FnMut() -> Option<String> + Send + 'a,
     {
         self.base.check_magic(
             ArchiveMagic::Read,
@@ -3546,13 +3546,13 @@ mod tests {
 
     #[test]
     fn read_data_handles_eof_offset_less_than_output_and_prevents_reentry() {
-        use std::cell::Cell;
-        use std::rc::Rc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
 
         struct ZeroOffsetEofFormat {
             emitted_data: bool,
             eof_offset: i64,
-            eof_calls: Rc<Cell<usize>>,
+            eof_calls: Arc<AtomicUsize>,
         }
 
         impl ReadFormat for ZeroOffsetEofFormat {
@@ -3587,7 +3587,7 @@ mod tests {
                     buf.extend_from_slice(b"hello");
                     return Ok(ReadDataStatus::Data { offset: 0, len: 5 });
                 }
-                self.eof_calls.set(self.eof_calls.get() + 1);
+                self.eof_calls.fetch_add(1, Ordering::Relaxed);
                 Ok(ReadDataStatus::Eof {
                     offset: self.eof_offset,
                 })
@@ -3596,12 +3596,12 @@ mod tests {
 
         // 1. Format returning Eof { offset: 0 } after yielding 5 bytes must return EOF
         // cleanly without Retry and without calling read_data() again after EOF.
-        let eof_calls_1 = Rc::new(Cell::new(0usize));
+        let eof_calls_1 = Arc::new(AtomicUsize::new(0));
         let mut r1 = ArchiveReader::new();
         r1.register_format(Box::new(ZeroOffsetEofFormat {
             emitted_data: false,
             eof_offset: 0,
-            eof_calls: Rc::clone(&eof_calls_1),
+            eof_calls: Arc::clone(&eof_calls_1),
         }))
         .unwrap();
         r1.open_memory(b"x").unwrap();
@@ -3611,16 +3611,16 @@ mod tests {
         assert_eq!(&buf[..5], b"hello");
         assert_eq!(r1.read_data(&mut buf).unwrap(), 0);
         assert_eq!(r1.read_data(&mut buf).unwrap(), 0);
-        assert_eq!(eof_calls_1.get(), 1);
+        assert_eq!(eof_calls_1.load(Ordering::Relaxed), 1);
 
         // 2. Trailing sparse hole filled across exact-sized caller buffers must not
         // re-invoke fmt.read_data() after EOF.
-        let eof_calls_2 = Rc::new(Cell::new(0usize));
+        let eof_calls_2 = Arc::new(AtomicUsize::new(0));
         let mut r2 = ArchiveReader::new();
         r2.register_format(Box::new(ZeroOffsetEofFormat {
             emitted_data: false,
             eof_offset: 9,
-            eof_calls: Rc::clone(&eof_calls_2),
+            eof_calls: Arc::clone(&eof_calls_2),
         }))
         .unwrap();
         r2.open_memory(b"x").unwrap();
@@ -3629,7 +3629,7 @@ mod tests {
         assert_eq!(r2.read_data(&mut exact).unwrap(), 9);
         assert_eq!(&exact, b"hello\0\0\0\0");
         assert_eq!(r2.read_data(&mut exact).unwrap(), 0);
-        assert_eq!(eof_calls_2.get(), 1);
+        assert_eq!(eof_calls_2.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -3895,11 +3895,10 @@ mod tests {
 
     #[test]
     fn register_format_deduplicates_by_handler_identity_not_option_name() {
-        use std::cell::RefCell;
-        use std::rc::Rc;
+        use std::sync::{Arc, Mutex};
 
         struct SharedNameStreamable {
-            seen_opt: Rc<RefCell<Option<String>>>,
+            seen_opt: Arc<Mutex<Option<String>>>,
         }
 
         impl ReadFormat for SharedNameStreamable {
@@ -3920,7 +3919,7 @@ mod tests {
                 value: Option<&str>,
             ) -> ArchiveResult<OptionOutcome> {
                 if key == "hdrcharset" {
-                    *self.seen_opt.borrow_mut() = value.map(ToOwned::to_owned);
+                    *self.seen_opt.lock().unwrap() = value.map(ToOwned::to_owned);
                     return Ok(OptionOutcome::Ok);
                 }
                 Ok(OptionOutcome::UnknownOption)
@@ -3948,7 +3947,7 @@ mod tests {
         }
 
         struct SharedNameSeekable {
-            seen_opt: Rc<RefCell<Option<String>>>,
+            seen_opt: Arc<Mutex<Option<String>>>,
         }
 
         impl ReadFormat for SharedNameSeekable {
@@ -3972,7 +3971,7 @@ mod tests {
                 value: Option<&str>,
             ) -> ArchiveResult<OptionOutcome> {
                 if key == "hdrcharset" {
-                    *self.seen_opt.borrow_mut() = value.map(ToOwned::to_owned);
+                    *self.seen_opt.lock().unwrap() = value.map(ToOwned::to_owned);
                     return Ok(OptionOutcome::Ok);
                 }
                 Ok(OptionOutcome::UnknownOption)
@@ -4001,14 +4000,14 @@ mod tests {
 
         // 1. Two distinct concrete ReadFormat types sharing option module name "zip"
         // both register cleanly, receive shared "zip:*" options, and reject repeats.
-        let stream_opt = Rc::new(RefCell::new(None));
-        let seek_opt = Rc::new(RefCell::new(None));
+        let stream_opt = Arc::new(Mutex::new(None));
+        let seek_opt = Arc::new(Mutex::new(None));
         let mut reader = ArchiveReader::new();
 
         assert_eq!(
             reader
                 .register_format(Box::new(SharedNameStreamable {
-                    seen_opt: Rc::clone(&stream_opt),
+                    seen_opt: Arc::clone(&stream_opt),
                 }))
                 .unwrap(),
             ArchiveStatus::Ok
@@ -4016,7 +4015,7 @@ mod tests {
         assert_eq!(
             reader
                 .register_format(Box::new(SharedNameSeekable {
-                    seen_opt: Rc::clone(&seek_opt),
+                    seen_opt: Arc::clone(&seek_opt),
                 }))
                 .unwrap(),
             ArchiveStatus::Ok
@@ -4025,7 +4024,7 @@ mod tests {
         assert_eq!(
             reader
                 .register_format(Box::new(SharedNameStreamable {
-                    seen_opt: Rc::new(RefCell::new(None)),
+                    seen_opt: Arc::new(Mutex::new(None)),
                 }))
                 .unwrap(),
             ArchiveStatus::Warn
@@ -4033,7 +4032,7 @@ mod tests {
         assert_eq!(
             reader
                 .register_format(Box::new(SharedNameSeekable {
-                    seen_opt: Rc::new(RefCell::new(None)),
+                    seen_opt: Arc::new(Mutex::new(None)),
                 }))
                 .unwrap(),
             ArchiveStatus::Warn
@@ -4043,8 +4042,8 @@ mod tests {
             reader.set_options(Some("zip:hdrcharset=UTF-8")).unwrap(),
             ArchiveStatus::Ok
         );
-        assert_eq!(stream_opt.borrow().as_deref(), Some("UTF-8"));
-        assert_eq!(seek_opt.borrow().as_deref(), Some("UTF-8"));
+        assert_eq!(stream_opt.lock().unwrap().as_deref(), Some("UTF-8"));
+        assert_eq!(seek_opt.lock().unwrap().as_deref(), Some("UTF-8"));
 
         // Seekable memory stream picks the higher-bidding seekable handler.
         reader.open_memory(b"PK\x03\x04").unwrap();
@@ -4055,12 +4054,12 @@ mod tests {
         let mut non_seek_reader = ArchiveReader::new();
         non_seek_reader
             .register_format(Box::new(SharedNameStreamable {
-                seen_opt: Rc::new(RefCell::new(None)),
+                seen_opt: Arc::new(Mutex::new(None)),
             }))
             .unwrap();
         non_seek_reader
             .register_format(Box::new(SharedNameSeekable {
-                seen_opt: Rc::new(RefCell::new(None)),
+                seen_opt: Arc::new(Mutex::new(None)),
             }))
             .unwrap();
         let cursor = std::io::Cursor::new(&b"PK\x03\x04"[..]);
@@ -4074,7 +4073,7 @@ mod tests {
         // handlers under one option module name by overriding registration_id().
         struct ParameterizedSharedName {
             reg_id: &'static str,
-            seen_opt: Rc<RefCell<Option<String>>>,
+            seen_opt: Arc<Mutex<Option<String>>>,
         }
 
         impl ReadFormat for ParameterizedSharedName {
@@ -4096,7 +4095,7 @@ mod tests {
                 value: Option<&str>,
             ) -> ArchiveResult<OptionOutcome> {
                 if key == "ignorecrc32" {
-                    *self.seen_opt.borrow_mut() = Some(value.unwrap_or("1").to_owned());
+                    *self.seen_opt.lock().unwrap() = Some(value.unwrap_or("1").to_owned());
                     return Ok(OptionOutcome::Ok);
                 }
                 Ok(OptionOutcome::UnknownOption)
@@ -4119,14 +4118,14 @@ mod tests {
             }
         }
 
-        let opt_a = Rc::new(RefCell::new(None));
-        let opt_b = Rc::new(RefCell::new(None));
+        let opt_a = Arc::new(Mutex::new(None));
+        let opt_b = Arc::new(Mutex::new(None));
         let mut r_param = ArchiveReader::new();
         assert_eq!(
             r_param
                 .register_format(Box::new(ParameterizedSharedName {
                     reg_id: "zip_streamable",
-                    seen_opt: Rc::clone(&opt_a),
+                    seen_opt: Arc::clone(&opt_a),
                 }))
                 .unwrap(),
             ArchiveStatus::Ok
@@ -4135,7 +4134,7 @@ mod tests {
             r_param
                 .register_format(Box::new(ParameterizedSharedName {
                     reg_id: "zip_seekable",
-                    seen_opt: Rc::clone(&opt_b),
+                    seen_opt: Arc::clone(&opt_b),
                 }))
                 .unwrap(),
             ArchiveStatus::Ok
@@ -4144,7 +4143,7 @@ mod tests {
             r_param
                 .register_format(Box::new(ParameterizedSharedName {
                     reg_id: "zip_streamable",
-                    seen_opt: Rc::new(RefCell::new(None)),
+                    seen_opt: Arc::new(Mutex::new(None)),
                 }))
                 .unwrap(),
             ArchiveStatus::Warn
@@ -4153,7 +4152,7 @@ mod tests {
             r_param.set_options(Some("zip:ignorecrc32=1")).unwrap(),
             ArchiveStatus::Ok
         );
-        assert_eq!(opt_a.borrow().as_deref(), Some("1"));
-        assert_eq!(opt_b.borrow().as_deref(), Some("1"));
+        assert_eq!(opt_a.lock().unwrap().as_deref(), Some("1"));
+        assert_eq!(opt_b.lock().unwrap().as_deref(), Some("1"));
     }
 }

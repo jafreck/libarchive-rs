@@ -1409,11 +1409,11 @@ impl ReadSource for MultiVolumeReadSource<'_> {
 // CallbackReadSource (`archive_read_open` / `archive_read_open2`)
 // ---------------------------------------------------------------------------
 
-type OpenCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + 'a>;
-type ReadCb<'a> = Box<dyn FnMut(&mut [u8]) -> ArchiveResult<usize> + 'a>;
-type SkipCb<'a> = Box<dyn FnMut(u64) -> ArchiveResult<u64> + 'a>;
-type SeekCb<'a> = Box<dyn FnMut(i64, SeekWhence) -> ArchiveResult<u64> + 'a>;
-type CloseCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + 'a>;
+type OpenCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + Send + 'a>;
+type ReadCb<'a> = Box<dyn FnMut(&mut [u8]) -> ArchiveResult<usize> + Send + 'a>;
+type SkipCb<'a> = Box<dyn FnMut(u64) -> ArchiveResult<u64> + Send + 'a>;
+type SeekCb<'a> = Box<dyn FnMut(i64, SeekWhence) -> ArchiveResult<u64> + Send + 'a>;
+type CloseCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + Send + 'a>;
 
 /// Closure-backed [`ReadSource`] matching `archive_read_open` and
 /// `archive_read_open2`.
@@ -1431,7 +1431,7 @@ impl<'a> CallbackReadSource<'a> {
     /// Construct a callback source with the required `reader` closure.
     pub fn new<R>(reader: R) -> Self
     where
-        R: FnMut(&mut [u8]) -> ArchiveResult<usize> + 'a,
+        R: FnMut(&mut [u8]) -> ArchiveResult<usize> + Send + 'a,
     {
         Self {
             opener: None,
@@ -1447,7 +1447,7 @@ impl<'a> CallbackReadSource<'a> {
     /// Attach an optional open callback invoked before reading begins.
     pub fn with_open<F>(mut self, opener: F) -> Self
     where
-        F: FnMut() -> ArchiveResult<()> + 'a,
+        F: FnMut() -> ArchiveResult<()> + Send + 'a,
     {
         self.opener = Some(Box::new(opener));
         self
@@ -1456,7 +1456,7 @@ impl<'a> CallbackReadSource<'a> {
     /// Attach an optional skip callback.
     pub fn with_skip<F>(mut self, skipper: F) -> Self
     where
-        F: FnMut(u64) -> ArchiveResult<u64> + 'a,
+        F: FnMut(u64) -> ArchiveResult<u64> + Send + 'a,
     {
         self.skipper = Some(Box::new(skipper));
         self
@@ -1465,7 +1465,7 @@ impl<'a> CallbackReadSource<'a> {
     /// Attach an optional seek callback.
     pub fn with_seek<F>(mut self, seeker: F) -> Self
     where
-        F: FnMut(i64, SeekWhence) -> ArchiveResult<u64> + 'a,
+        F: FnMut(i64, SeekWhence) -> ArchiveResult<u64> + Send + 'a,
     {
         self.seeker = Some(Box::new(seeker));
         self
@@ -1474,7 +1474,7 @@ impl<'a> CallbackReadSource<'a> {
     /// Attach an optional close callback.
     pub fn with_close<F>(mut self, closer: F) -> Self
     where
-        F: FnMut() -> ArchiveResult<()> + 'a,
+        F: FnMut() -> ArchiveResult<()> + Send + 'a,
     {
         self.closer = Some(Box::new(closer));
         self
@@ -1864,13 +1864,13 @@ impl<'a> ArchiveReader<'a> {
     }
 
     /// Open an archive from any non-seekable [`std::io::Read`] stream.
-    pub fn open_reader<R: Read + 'a>(&mut self, reader: R) -> ArchiveResult<ArchiveStatus> {
+    pub fn open_reader<R: Read + Send + 'a>(&mut self, reader: R) -> ArchiveResult<ArchiveStatus> {
         self.open_source(Box::new(IoReadSource::new(reader)))
     }
 
     /// Open an archive from any seekable [`std::io::Read`] + [`std::io::Seek`]
     /// stream.
-    pub fn open_seekable_reader<R: Read + Seek + 'a>(
+    pub fn open_seekable_reader<R: Read + Seek + Send + 'a>(
         &mut self,
         reader: R,
     ) -> ArchiveResult<ArchiveStatus> {
@@ -2146,30 +2146,33 @@ mod tests {
 
     #[test]
     fn custom_callbacks_open_read_close_and_open_failure_cleanup() {
-        let opened = Rc::new(Cell::new(false));
-        let closed = Rc::new(Cell::new(false));
-        let data = b"callback stream data".to_vec();
-        let pos = Rc::new(Cell::new(0usize));
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
 
-        let opened_c = Rc::clone(&opened);
-        let closed_c = Rc::clone(&closed);
-        let pos_c = Rc::clone(&pos);
+        let opened = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let data = b"callback stream data".to_vec();
+        let pos = Arc::new(AtomicUsize::new(0));
+
+        let opened_c = Arc::clone(&opened);
+        let closed_c = Arc::clone(&closed);
+        let pos_c = Arc::clone(&pos);
         let src = CallbackReadSource::new(move |dst| {
-            let cur = pos_c.get();
+            let cur = pos_c.load(Ordering::Relaxed);
             if cur >= data.len() {
                 return Ok(0);
             }
             let n = dst.len().min(data.len() - cur);
             dst[..n].copy_from_slice(&data[cur..cur + n]);
-            pos_c.set(cur + n);
+            pos_c.store(cur + n, Ordering::Relaxed);
             Ok(n)
         })
         .with_open(move || {
-            opened_c.set(true);
+            opened_c.store(true, Ordering::Relaxed);
             Ok(())
         })
         .with_close(move || {
-            closed_c.set(true);
+            closed_c.store(true, Ordering::Relaxed);
             Ok(())
         });
 
@@ -2178,21 +2181,21 @@ mod tests {
             .register_format(Box::new(SimpleStreamFormat::new(false)))
             .unwrap();
         reader.open_callbacks(src).unwrap();
-        assert!(opened.get());
+        assert!(opened.load(Ordering::Relaxed));
         let _ = reader.next_header().unwrap().unwrap();
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"callback stream data");
         reader.close().unwrap();
-        assert!(closed.get());
+        assert!(closed.load(Ordering::Relaxed));
 
         // If open callback fails, close callback MUST be called for cleanup.
-        let fail_closed = Rc::new(Cell::new(false));
-        let fail_closed_c = Rc::clone(&fail_closed);
+        let fail_closed = Arc::new(AtomicBool::new(false));
+        let fail_closed_c = Arc::clone(&fail_closed);
         let fail_src = CallbackReadSource::new(|_| Ok(0))
             .with_open(|| Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "open boom")))
             .with_close(move || {
-                fail_closed_c.set(true);
+                fail_closed_c.store(true, Ordering::Relaxed);
                 Ok(())
             });
         let mut r_fail = ArchiveReader::new();
@@ -2201,7 +2204,7 @@ mod tests {
             .unwrap();
         let err = r_fail.open_callbacks(fail_src).unwrap_err();
         assert_eq!(err.message(), "open boom");
-        assert!(fail_closed.get());
+        assert!(fail_closed.load(Ordering::Relaxed));
         assert_eq!(r_fail.state(), ArchiveState::FATAL);
     }
 
@@ -2353,47 +2356,49 @@ mod tests {
 
         // 3. CallbackReadSource volumes are closed only on MultiVolumeReadSource::close(),
         // not prematurely during cross-volume seeks.
-        let close_count = Rc::new(Cell::new(0usize));
-        let make_cb = |bytes: &'static [u8], cc: Rc<Cell<usize>>| {
-            let pos = Rc::new(Cell::new(0usize));
-            let closed = Rc::new(Cell::new(false));
-            let pos_r = Rc::clone(&pos);
-            let closed_r = Rc::clone(&closed);
-            let pos_s = Rc::clone(&pos);
-            let closed_s = Rc::clone(&closed);
-            let closed_c = Rc::clone(&closed);
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let make_cb = |bytes: &'static [u8], cc: Arc<AtomicUsize>| {
+            let pos = Arc::new(AtomicUsize::new(0));
+            let closed = Arc::new(AtomicBool::new(false));
+            let pos_r = Arc::clone(&pos);
+            let closed_r = Arc::clone(&closed);
+            let pos_s = Arc::clone(&pos);
+            let closed_s = Arc::clone(&closed);
+            let closed_c = Arc::clone(&closed);
             CallbackReadSource::new(move |dst| {
-                if closed_r.get() {
+                if closed_r.load(Ordering::Relaxed) {
                     return Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "closed"));
                 }
-                let p = pos_r.get();
+                let p = pos_r.load(Ordering::Relaxed);
                 if p >= bytes.len() {
                     return Ok(0);
                 }
                 let n = dst.len().min(bytes.len() - p);
                 dst[..n].copy_from_slice(&bytes[p..p + n]);
-                pos_r.set(p + n);
+                pos_r.store(p + n, Ordering::Relaxed);
                 Ok(n)
             })
             .with_seek(move |off, whence| {
-                if closed_s.get() {
+                if closed_s.load(Ordering::Relaxed) {
                     return Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "closed"));
                 }
                 let base = match whence {
                     SeekWhence::Start => 0i64,
-                    SeekWhence::Current => pos_s.get() as i64,
+                    SeekWhence::Current => pos_s.load(Ordering::Relaxed) as i64,
                     SeekWhence::End => bytes.len() as i64,
                 };
                 let target = base + off;
                 if target < 0 || target > bytes.len() as i64 {
                     return Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "oob"));
                 }
-                pos_s.set(target as usize);
+                pos_s.store(target as usize, Ordering::Relaxed);
                 Ok(target as u64)
             })
             .with_close(move || {
-                closed_c.set(true);
-                cc.set(cc.get() + 1);
+                closed_c.store(true, Ordering::Relaxed);
+                cc.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             })
         };
@@ -2402,17 +2407,17 @@ mod tests {
         r_cb.register_format(Box::new(SimpleStreamFormat::new(true)))
             .unwrap();
         r_cb.open_sources(vec![
-            Box::new(make_cb(b"AAA", Rc::clone(&close_count))),
-            Box::new(make_cb(b"BBB", Rc::clone(&close_count))),
+            Box::new(make_cb(b"AAA", Arc::clone(&close_count))),
+            Box::new(make_cb(b"BBB", Arc::clone(&close_count))),
         ])
         .unwrap();
-        assert_eq!(close_count.get(), 0);
+        assert_eq!(close_count.load(Ordering::Relaxed), 0);
         let _ = r_cb.next_header().unwrap().unwrap();
         let mut out_cb = Vec::new();
         r_cb.read_to_end(&mut out_cb).unwrap();
         assert_eq!(out_cb, b"AAABBB");
         r_cb.close().unwrap();
-        assert_eq!(close_count.get(), 2);
+        assert_eq!(close_count.load(Ordering::Relaxed), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

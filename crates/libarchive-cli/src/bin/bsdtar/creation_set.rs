@@ -9,7 +9,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use libarchive_cli::fe::LineReader;
-use libarchive_rs::compat::{ArchiveError, ArchiveReader, ArchiveWriter};
+use libarchive_pure::compat::{ArchiveError, ArchiveReader, ArchiveWriter};
 
 /// A single filter entry registered in [`CreationSet`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -494,7 +494,7 @@ impl<R: Read> NamesFromFile<R> {
 mod tests {
     use std::io::Cursor;
 
-    use libarchive_rs::compat::{ArchiveReader, ArchiveWriter, FilterCode};
+    use libarchive_pure::compat::{ArchiveReader, ArchiveWriter, FilterCode};
 
     use super::*;
 

@@ -143,7 +143,7 @@ fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<(), ProbeError> {
             writeln!(
                 out,
                 "libarchive-probe {}",
-                libarchive_rs::compat::archive_version_string()
+                libarchive_pure::compat::archive_version_string()
             )
             .map_err(|e| ProbeError::Cli(format!("failed to write output: {e}")))?;
             Ok(())

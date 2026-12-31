@@ -9,20 +9,20 @@
 mod cmdline;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, BufRead, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::ExitCode;
+use std::sync::Mutex;
 
 use cmdline::{BsdUnzipOptions, ParseError, ParseResult, USAGE_TEXT};
 use libarchive_cli::fe::err::errno_message;
 use libarchive_cli::fe::{
     fnmatch_bytes, lafe_getline, lafe_readpassphrase, lafe_setprogname, Zeroizing, FNM_CASEFOLD,
 };
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     support_format_zip, ArchiveEntry, ArchiveError, ArchiveReader, ArchiveResult, ArchiveStatus,
     LocalTimeZone, AE_IFDIR, AE_IFLNK, AE_IFREG,
 };
@@ -73,8 +73,8 @@ enum ExistingAction {
 #[cfg(test)]
 struct TestHooks<'a> {
     cwd: BorrowedFd<'a>,
-    stdin_archive: Option<Box<dyn Read + 'a>>,
-    passphrase_prompt: Option<Box<dyn FnMut() -> io::Result<Zeroizing<String>> + 'a>>,
+    stdin_archive: Option<Box<dyn Read + Send + 'a>>,
+    passphrase_prompt: Option<Box<dyn FnMut() -> io::Result<Zeroizing<String>> + Send + 'a>>,
     tz: LocalTimeZone,
 }
 
@@ -84,8 +84,8 @@ struct UnzipRunner<'a, WOut: Write, WErr: Write, RIn: BufRead> {
     stderr: &'a mut WErr,
     prompt_in: &'a mut RIn,
     cwd: BorrowedFd<'a>,
-    stdin_archive: Option<Box<dyn Read + 'a>>,
-    passphrase_prompt: Option<Box<dyn FnMut() -> io::Result<Zeroizing<String>> + 'a>>,
+    stdin_archive: Option<Box<dyn Read + Send + 'a>>,
+    passphrase_prompt: Option<Box<dyn FnMut() -> io::Result<Zeroizing<String>> + Send + 'a>>,
     tz: LocalTimeZone,
     noeol: bool,
     buffer: Vec<u8>,
@@ -1221,7 +1221,7 @@ impl<'a, WOut: Write, WErr: Write, RIn: BufRead> UnzipRunner<'a, WOut, WErr, RIn
     }
 
     fn unzip(&mut self) -> UnzipResult<()> {
-        let passphrase_error: RefCell<Option<io::Error>> = RefCell::new(None);
+        let passphrase_error: Mutex<Option<io::Error>> = Mutex::new(None);
         let custom_prompt = self.passphrase_prompt.take();
         let stdin_archive = self.stdin_archive.take();
 
@@ -1238,7 +1238,7 @@ impl<'a, WOut: Write, WErr: Write, RIn: BufRead> UnzipRunner<'a, WOut, WErr, RIn
             let _ = reader.add_passphrase(passphrase);
         } else {
             let err_cell = &passphrase_error;
-            let mut prompt_fn: Box<dyn FnMut() -> io::Result<Zeroizing<String>> + '_> =
+            let mut prompt_fn: Box<dyn FnMut() -> io::Result<Zeroizing<String>> + Send + '_> =
                 match custom_prompt {
                     Some(cb) => cb,
                     None => Box::new(|| lafe_readpassphrase("\nEnter password: ", PPBUFF_SIZE)),
@@ -1253,7 +1253,7 @@ impl<'a, WOut: Write, WErr: Write, RIn: BufRead> UnzipRunner<'a, WOut, WErr, RIn
                 }
                 Err(err) => {
                     if err.kind() != io::ErrorKind::Interrupted {
-                        *err_cell.borrow_mut() = Some(err);
+                        *err_cell.lock().unwrap_or_else(|e| e.into_inner()) = Some(err);
                     }
                     None
                 }
@@ -1309,7 +1309,11 @@ impl<'a, WOut: Write, WErr: Write, RIn: BufRead> UnzipRunner<'a, WOut, WErr, RIn
 
         loop {
             let next_res = reader.next_header_into(&mut entry);
-            if let Some(err) = passphrase_error.borrow_mut().take() {
+            if let Some(err) = passphrase_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 return Err(self.error_io("Error reading password", &err));
             }
             match next_res {
@@ -1336,7 +1340,11 @@ impl<'a, WOut: Write, WErr: Write, RIn: BufRead> UnzipRunner<'a, WOut, WErr, RIn
                 self.ac_status(&reader, res)
             };
 
-            if let Some(err) = passphrase_error.borrow_mut().take() {
+            if let Some(err) = passphrase_error
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+            {
                 return Err(self.error_io("Error reading password", &err));
             }
             step_res?;
@@ -1684,7 +1692,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use libarchive_rs::compat::{set_format_zip, ArchiveWriter};
+    use libarchive_pure::compat::{set_format_zip, ArchiveWriter};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
