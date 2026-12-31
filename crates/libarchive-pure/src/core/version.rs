@@ -19,7 +19,7 @@ pub const ARCHIVE_VERSION_STRING: &str = "libarchive 3.8.12";
 /// Detailed library and pure-Rust backend version summary (`archive_version_details`).
 pub const ARCHIVE_VERSION_DETAILS: &str = concat!(
     "libarchive 3.8.12",
-    " zlib/miniz_oxide",
+    " zlib/zlib-rs",
     " liblzma/lzma-rust2",
     " bz2lib/bzip2-rs",
     " liblz4/lz4_flex",
@@ -48,7 +48,7 @@ pub const fn archive_version_details() -> &'static str {
 /// Pure-Rust zlib/deflate backend identifier (`archive_zlib_version()`).
 #[inline]
 pub const fn archive_zlib_version() -> Option<&'static str> {
-    Some("miniz_oxide")
+    Some("zlib-rs")
 }
 
 /// Pure-Rust LZMA/XZ backend identifier (`archive_liblzma_version()`).

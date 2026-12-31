@@ -3,7 +3,7 @@
 //!
 //! Mirrors `libarchive/archive_read_support_filter_gzip.c` and
 //! `libarchive/archive_write_add_filter_gzip.c` using `flate2` with the
-//! pure-Rust `miniz_oxide` backend (`#![forbid(unsafe_code)]`).
+//! pure-Rust `zlib-rs` backend.
 //!
 //! Features:
 //! - Automatic bidding (`27` verified header bits) and multi-member
