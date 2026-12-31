@@ -84,6 +84,7 @@ pub const fn makedev_netbsd(major: u64, minor: u64) -> u64 {
 
 #[cfg(unix)]
 #[inline]
+#[allow(clippy::unnecessary_cast)]
 fn dev_to_u64(dev: rustix::fs::Dev) -> u64 {
     #[cfg(any(
         target_os = "macos",

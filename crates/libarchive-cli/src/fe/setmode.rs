@@ -79,7 +79,9 @@ fn current_umask() -> u32 {
     let _guard = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let old = rustix::process::umask(rustix::fs::Mode::empty());
     let _ = rustix::process::umask(old);
-    old.bits() as u32
+    #[allow(clippy::unnecessary_cast)]
+    let bits = old.bits() as u32;
+    bits
 }
 
 #[cfg(not(unix))]

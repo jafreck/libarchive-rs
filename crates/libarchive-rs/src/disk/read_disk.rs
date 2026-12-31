@@ -575,6 +575,7 @@ impl Tree {
 
     /// Equivalent to `S_ISDIR(tree_current_stat()->st_mode)`, avoiding extra
     /// syscalls when `lstat` is already cached.
+    #[allow(clippy::unnecessary_cast)]
     fn current_is_dir(&mut self) -> bool {
         if let Some(lst) = self.cached_lstat {
             let ft = FileType::from_mode(lst.st_mode as u32);
@@ -592,6 +593,7 @@ impl Tree {
     }
 
     /// Equivalent to `S_ISDIR(tree_current_lstat()->st_mode)`.
+    #[allow(clippy::unnecessary_cast)]
     fn current_is_physical_dir(&mut self) -> bool {
         if let Some(st) = self.cached_stat {
             if FileType::from_mode(st.st_mode as u32) != FileType::Directory {
@@ -1164,7 +1166,7 @@ fn check_nodump(tree: &mut Tree, st: &Stat, follow_symlinks: bool) -> bool {
     #[cfg(target_os = "linux")]
     {
         use crate::entry::fflags::FS_NODUMP_FL;
-        let ft = FileType::from_mode(st.st_mode as u32);
+        let ft = FileType::from_mode(st.st_mode);
         if matches!(ft, FileType::Regular | FileType::Directory) {
             if let Some(dirfd) = tree.working_dir_fd.as_ref() {
                 let mut oflags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
