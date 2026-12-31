@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -66,6 +67,23 @@ void populate_entry(struct archive_entry* e, const EntrySpec& s, bool allow_hard
     }
 }
 
+struct ChunkedReadCtx {
+    const uint8_t* data;
+    size_t len;
+    size_t pos;
+    size_t chunk_size;
+};
+
+la_ssize_t chunked_read_cb(struct archive*, void* client_data, const void** buff) {
+    auto* ctx = static_cast<ChunkedReadCtx*>(client_data);
+    if (ctx->pos >= ctx->len) return 0;
+    size_t take = ctx->len - ctx->pos;
+    if (take > ctx->chunk_size) take = ctx->chunk_size;
+    *buff = ctx->data + ctx->pos;
+    ctx->pos += take;
+    return static_cast<la_ssize_t>(take);
+}
+
 uint64_t c_read_archive(ByteSlice bytes, const ReadSpec* spec, int verify, EngineChecksum* out) {
     struct archive* a = archive_read_new();
     check_ok(a, archive_read_support_filter_all(a), "support_filter_all");
@@ -79,7 +97,12 @@ uint64_t c_read_archive(ByteSlice bytes, const ReadSpec* spec, int verify, Engin
     if (spec->passphrase) {
         check_ok(a, archive_read_add_passphrase(a, spec->passphrase), "add_passphrase");
     }
-    check_ok(a, archive_read_open_memory(a, bytes.data, bytes.len), "open_memory");
+    ChunkedReadCtx chunk_ctx{bytes.data, bytes.len, 0, spec->chunk_size};
+    if (spec->chunk_size > 0) {
+        check_ok(a, archive_read_open(a, &chunk_ctx, nullptr, chunked_read_cb, nullptr), "open_chunked");
+    } else {
+        check_ok(a, archive_read_open_memory(a, bytes.data, bytes.len), "open_memory");
+    }
 
     struct archive_entry* entry = archive_entry_new();
     uint64_t sink = 0;
@@ -87,15 +110,24 @@ uint64_t c_read_archive(ByteSlice bytes, const ReadSpec* spec, int verify, Engin
     int64_t entry_count = 0;
     int64_t logical_bytes = 0;
     alignas(64) uint8_t consume_buf[65536];
+    const char* select_path = (spec->select_path && spec->select_path[0] != '\0') ? spec->select_path : nullptr;
+    size_t select_len = select_path ? std::strlen(select_path) : 0;
 
     while (true) {
         int rc = archive_read_next_header2(a, entry);
         if (rc == ARCHIVE_EOF) break;
         check_ok(a, rc, "next_header2");
 
-        entry_count++;
         const char* p = archive_entry_pathname(entry);
         size_t plen = p ? std::strlen(p) : 0;
+        if (select_path) {
+            if (plen != select_len || std::memcmp(p, select_path, select_len) != 0) {
+                check_ok(a, archive_read_data_skip(a), "select read_data_skip");
+                continue;
+            }
+        }
+
+        entry_count++;
         uint32_t ftype = static_cast<uint32_t>(archive_entry_filetype(entry)) & 0170000U;
         int64_t esize = static_cast<int64_t>(archive_entry_size(entry));
 
@@ -150,6 +182,7 @@ uint64_t c_read_archive(ByteSlice bytes, const ReadSpec* spec, int verify, Engin
                 }
             }
         }
+        if (select_path) break;
     }
 
     archive_entry_free(entry);
@@ -426,7 +459,7 @@ uint64_t c_disk_read(const char* dir_path, int verify, EngineChecksum* out) {
     return sink ^ static_cast<uint64_t>(logical_bytes);
 }
 
-uint64_t c_disk_extract(ByteSlice tar_bytes, const char* scratch_dir, int verify, EngineChecksum* out) {
+uint64_t c_disk_extract(const char* archive_path, const char* scratch_dir, int verify, EngineChecksum* out) {
     char saved_cwd[4096];
     if (!getcwd(saved_cwd, sizeof(saved_cwd)) || chdir(scratch_dir) != 0) {
         std::fprintf(stderr, "chdir(%s) failed\n", scratch_dir);
@@ -434,8 +467,9 @@ uint64_t c_disk_extract(ByteSlice tar_bytes, const char* scratch_dir, int verify
     }
 
     struct archive* a = archive_read_new();
-    check_ok(a, archive_read_support_format_tar(a), "extract support_tar");
-    check_ok(a, archive_read_open_memory(a, tar_bytes.data, tar_bytes.len), "extract open_memory");
+    check_ok(a, archive_read_support_filter_all(a), "extract support_filter_all");
+    check_ok(a, archive_read_support_format_all(a), "extract support_format_all");
+    check_ok(a, archive_read_open_filename(a, archive_path, 65536), "extract open_filename");
 
     struct archive* ext = archive_write_disk_new();
     check_ok(ext, archive_write_disk_set_options(
@@ -492,13 +526,114 @@ uint64_t c_disk_extract(ByteSlice tar_bytes, const char* scratch_dir, int verify
     return sink ^ static_cast<uint64_t>(entry_count);
 }
 
+uint64_t c_disk_create(const char* src_dir, const char* out_archive_path, const WriteSpec* spec,
+                       int verify, EngineChecksum* out) {
+    struct archive* disk = archive_read_disk_new();
+    check_ok(disk, archive_read_disk_set_symlink_physical(disk), "disk_create symlink_physical");
+    check_ok(disk, archive_read_disk_set_behavior(
+                 disk, ARCHIVE_READDISK_NO_ACL | ARCHIVE_READDISK_NO_XATTR | ARCHIVE_READDISK_NO_FFLAGS),
+             "disk_create behavior");
+    check_ok(disk, archive_read_disk_open(disk, src_dir), "disk_create open");
+
+    struct archive* w = archive_write_new();
+    check_ok(w, archive_write_set_format_by_name(w, spec->format_name), spec->format_name);
+    if (spec->filters_csv && spec->filters_csv[0] != '\0') {
+        const char* p = spec->filters_csv;
+        while (*p) {
+            const char* comma = std::strchr(p, ',');
+            std::string name = comma ? std::string(p, static_cast<size_t>(comma - p)) : std::string(p);
+            check_ok(w, archive_write_add_filter_by_name(w, name.c_str()), name.c_str());
+            if (!comma) break;
+            p = comma + 1;
+        }
+    }
+    if (spec->options_str && spec->options_str[0] != '\0') {
+        check_ok(w, archive_write_set_options(w, spec->options_str), spec->options_str);
+    }
+    check_ok(w, archive_write_open_filename(w, out_archive_path), "disk_create open_filename");
+
+    struct archive_entry* e = archive_entry_new();
+    std::string prefix = src_dir;
+    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+    int64_t entry_count = 0, logical_bytes = 0;
+    uint64_t fold_xor = 0, sink = 0;
+
+    while (true) {
+        int rc = archive_read_next_header2(disk, e);
+        if (rc == ARCHIVE_EOF) break;
+        check_ok(disk, rc, "disk_create next_header2");
+        archive_read_disk_descend(disk);
+
+        const char* p = archive_entry_pathname(e);
+        std::string rel = p ? std::string(p) : std::string();
+        if (rel == src_dir || rel + "/" == prefix) continue;
+        if (rel.rfind(prefix, 0) == 0) rel = rel.substr(prefix.size());
+        archive_entry_copy_pathname(e, rel.c_str());
+
+        check_ok(w, archive_write_header(w, e), "disk_create write_header");
+        entry_count++;
+        uint32_t ftype = static_cast<uint32_t>(archive_entry_filetype(e)) & 0170000U;
+        uint64_t eh = bench_fnv1a_init();
+        if (verify) {
+            eh = bench_fnv1a_bytes(eh, reinterpret_cast<const uint8_t*>(rel.data()), rel.size());
+            eh = bench_fnv1a_u64(eh, ftype);
+        }
+        if (ftype == AE_IFREG) {
+            const void* buff = nullptr;
+            size_t sz = 0;
+            la_int64_t off = 0;
+            while (true) {
+                int drc = archive_read_data_block(disk, &buff, &sz, &off);
+                if (drc == ARCHIVE_EOF) break;
+                check_ok(disk, drc, "disk_create read_data_block");
+                if (sz > 0) {
+                    const uint8_t* ptr = static_cast<const uint8_t*>(buff);
+                    size_t rem = sz;
+                    while (rem > 0) {
+                        la_ssize_t wn = archive_write_data(w, ptr, rem);
+                        if (wn < 0) {
+                            std::fprintf(stderr, "C disk_create write_data failed: %s\n", archive_error_string(w));
+                            std::exit(1);
+                        }
+                        ptr += static_cast<size_t>(wn);
+                        rem -= static_cast<size_t>(wn);
+                    }
+                    logical_bytes += static_cast<int64_t>(sz);
+                    if (verify) eh = bench_fnv1a_bytes(eh, static_cast<const uint8_t*>(buff), sz);
+                    else sink += static_cast<uint64_t>(sz);
+                }
+            }
+        }
+        check_ok(w, archive_write_finish_entry(w), "disk_create finish_entry");
+        if (verify) fold_xor ^= eh;
+    }
+
+    archive_entry_free(e);
+    check_ok(w, archive_write_close(w), "disk_create write_close");
+    archive_write_free(w);
+    archive_read_close(disk);
+    archive_read_free(disk);
+
+    int64_t out_bytes = 0;
+    struct stat st{};
+    if (::stat(out_archive_path, &st) == 0) out_bytes = static_cast<int64_t>(st.st_size);
+
+    if (verify && out) {
+        out->entry_count = entry_count;
+        out->logical_bytes = logical_bytes;
+        out->output_bytes = out_bytes;
+        out->digest_u64 = fold_xor;
+    }
+    return sink ^ static_cast<uint64_t>(out_bytes);
+}
+
 const char* c_version(void) { return archive_version_string(); }
 const char* c_version_details(void) { return archive_version_details(); }
 
 static const EngineVTable kCEngineVTable = {
     c_version,       c_version_details, c_read_archive, c_write_archive, c_autodetect_batch,
     c_match_prepare, c_match_run,       c_match_destroy, c_linkresolve,   c_disk_read,
-    c_disk_extract,
+    c_disk_extract,  c_disk_create,
 };
 
 }  // namespace

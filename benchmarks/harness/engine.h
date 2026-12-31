@@ -52,11 +52,13 @@ typedef struct {
 } EngineChecksum;
 
 typedef struct {
-    int format_mode;         // 0=all, 1=zip_streamable, 2=zip_seekable
-    const char* passphrase;  // NULL if none
-    int skip_data;           // 1 = read_data_skip
-    int is_mtree;            // 1 = metadata-only mtree
-    int is_sparse;           // 1 = sparse offset hashing
+    int format_mode;          // 0=all, 1=zip_streamable, 2=zip_seekable
+    const char* passphrase;   // NULL if none
+    int skip_data;            // 1 = read_data_skip
+    int is_mtree;             // 1 = metadata-only mtree
+    int is_sparse;            // 1 = sparse offset hashing
+    size_t chunk_size;        // 0 = open_memory, >0 = non-seekable chunked Read callback
+    const char* select_path;  // NULL = read all entries; non-NULL = extract only matching entry
 } ReadSpec;
 
 typedef struct {
@@ -100,7 +102,9 @@ typedef struct {
 
     uint64_t (*linkresolve)(EntryList entries, int use_newc, int verify, EngineChecksum* out);
     uint64_t (*disk_read)(const char* dir_path, int verify, EngineChecksum* out);
-    uint64_t (*disk_extract)(ByteSlice tar_bytes, const char* scratch_dir, int verify, EngineChecksum* out);
+    uint64_t (*disk_extract)(const char* archive_path, const char* scratch_dir, int verify, EngineChecksum* out);
+    uint64_t (*disk_create)(const char* src_dir, const char* out_archive_path, const WriteSpec* spec,
+                            int verify, EngineChecksum* out);
 } EngineVTable;
 
 const EngineVTable* libarchive_c_engine_vtable(void);

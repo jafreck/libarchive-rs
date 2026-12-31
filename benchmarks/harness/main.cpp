@@ -1,5 +1,6 @@
 #include "engine.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -14,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <thread>
@@ -31,12 +33,25 @@ inline void do_not_optimize(T const& value) {
     asm volatile("" : : "r,m"(value) : "memory");
 }
 
+uint64_t peak_rss_kib() {
+    struct rusage ru{};
+    if (::getrusage(RUSAGE_SELF, &ru) != 0) return 0;
+#ifdef __APPLE__
+    return static_cast<uint64_t>(ru.ru_maxrss) / 1024ULL;
+#else
+    return static_cast<uint64_t>(ru.ru_maxrss);
+#endif
+}
+
 static constexpr uint32_t kIfReg = 0100000U;
 static constexpr uint32_t kIfDir = 0040000U;
 static constexpr uint32_t kIfLnk = 0120000U;
 static constexpr int64_t kBaseMtime = 1700000000LL;
 static constexpr int64_t kMatchCutoffMtime = kBaseMtime - 86400LL * 10LL;
 static constexpr const char* kBenchPassphrase = "libarchive-bench-secret-2026";
+static constexpr const char* kSelectTargetPath = "pkg_19/src/mod_09/target_select.rs";
+static constexpr size_t kStreamChunkBytes = 16 * 1024;
+static constexpr size_t kWriteBufCap = 96ULL * 1024ULL * 1024ULL;
 
 static const char* const kMatchExcludes[] = {
     "target/*", "vendor/*", "build/*", "*.o", "*.tmp",
@@ -126,17 +141,40 @@ void append_binary(SplitMix64& rng, std::vector<uint8_t>& out, size_t n, int id)
     out.resize(target);
 }
 
-void append_mixed(SplitMix64& rng, std::vector<uint8_t>& out, size_t n, int id) {
-    size_t s1 = n * 40 / 100, s2 = n * 30 / 100, s3 = n * 20 / 100, s4 = n - s1 - s2 - s3;
-    append_source(rng, out, s1, id);
-    append_json(rng, out, s2, id);
-    append_binary(rng, out, s3, id);
-    size_t target = out.size() + s4;
+void append_random(SplitMix64& rng, std::vector<uint8_t>& out, size_t n) {
+    size_t target = out.size() + n;
+    out.reserve(target);
     while (out.size() < target) {
         uint64_t v = rng.next_u64();
         out.insert(out.end(), reinterpret_cast<const uint8_t*>(&v), reinterpret_cast<const uint8_t*>(&v) + 8);
     }
     out.resize(target);
+}
+
+void append_mixed(SplitMix64& rng, std::vector<uint8_t>& out, size_t n, int id) {
+    size_t s1 = n / 4, s2 = n / 4, s3 = n / 4, s4 = n - s1 - s2 - s3;
+    append_source(rng, out, s1, id);
+    append_json(rng, out, s2, id);
+    append_binary(rng, out, s3, id);
+    append_random(rng, out, s4);
+}
+
+std::vector<uint8_t> read_bytes(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) { std::fprintf(stderr, "Failed to open fixture: %s\n", path.c_str()); std::exit(1); }
+    std::streamsize sz = f.tellg();
+    f.seekg(0, std::ios::beg);
+    std::vector<uint8_t> buf(static_cast<size_t>(sz));
+    if (sz > 0 && !f.read(reinterpret_cast<char*>(buf.data()), sz)) std::exit(1);
+    return buf;
+}
+
+void write_bytes(const fs::path& path, const uint8_t* data, size_t len) {
+    std::ofstream f(path, std::ios::binary | std::ios::trunc);
+    if (!f || (len > 0 && !f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len)))) {
+        std::fprintf(stderr, "Failed to write fixture: %s\n", path.c_str());
+        std::exit(1);
+    }
 }
 
 struct OwnedBundle {
@@ -171,29 +209,77 @@ struct OwnedBundle {
     EntryList view() const { return EntryList{specs.data(), specs.size()}; }
 };
 
-OwnedBundle make_large_stream(SplitMix64& rng) {
-    OwnedBundle b;
-    for (int i = 0; i < 8; ++i) {
-        std::vector<uint8_t> base, pay;
-        base.reserve(1024 * 1024);
-        append_mixed(rng, base, 1024 * 1024, 100 + i);
-        pay.reserve(4 * 1024 * 1024);
-        for (int k = 0; k < 4; ++k) {
-            char hdr[64];
-            int hl = std::snprintf(hdr, sizeof(hdr), "FILE_%02d_BLOCK_%02d_%016llx\n",
-                                   i, k, static_cast<unsigned long long>(rng.next_u64()));
-            pay.insert(pay.end(), reinterpret_cast<const uint8_t*>(hdr), reinterpret_cast<const uint8_t*>(hdr) + hl);
-            pay.insert(pay.end(), base.begin() + hl, base.end());
+// Real-world corpus loaded deterministically from the pinned C libarchive v3.8.12 source tree.
+OwnedBundle make_src_corpus(const fs::path& src_root, bool c_subset_only) {
+    if (!fs::exists(src_root)) {
+        std::fprintf(stderr, "Missing real source corpus directory: %s\n", src_root.c_str());
+        std::exit(1);
+    }
+    std::vector<std::pair<std::string, fs::path>> files;
+    fs::path walk_root = c_subset_only ? (src_root / "libarchive") : src_root;
+    for (auto it = fs::recursive_directory_iterator(walk_root, fs::directory_options::skip_permission_denied);
+         it != fs::recursive_directory_iterator(); ++it) {
+        const fs::path& p = it->path();
+        if (p.filename() == ".git" || (c_subset_only && p.filename() == "test")) {
+            it.disable_recursion_pending();
+            continue;
         }
-        char p[64]; std::snprintf(p, sizeof(p), "blobs/stream_%02d.bin", i);
-        uint64_t sz = pay.size();
-        b.add(p, kIfReg, 0644, kBaseMtime + i * 60, 0, 1, 1000 + i, 1, "", false, sz, std::move(pay));
+        if (!it->is_regular_file()) continue;
+        if (c_subset_only) {
+            std::string ext = p.extension().string();
+            if (ext != ".c" && ext != ".h") continue;
+        }
+        std::string rel = fs::relative(p, src_root).generic_string();
+        if (rel.empty() || rel.find("..") != std::string::npos || rel[0] == '/') continue;
+        files.emplace_back(std::move(rel), p);
+    }
+    std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (files.empty()) {
+        std::fprintf(stderr, "Empty real source corpus under: %s\n", walk_root.c_str());
+        std::exit(1);
+    }
+    OwnedBundle b;
+    uint64_t ino = 500000;
+    for (size_t i = 0; i < files.size(); ++i) {
+        auto data = read_bytes(files[i].second);
+        uint64_t sz = data.size();
+        b.add(files[i].first, kIfReg, 0644, kBaseMtime + static_cast<int64_t>(i), 0, 1, ino++, 1,
+              "", false, sz, std::move(data));
     }
     b.finalize();
     return b;
 }
 
-OwnedBundle make_small_tree(SplitMix64& rng, bool long_paths, bool subsec) {
+OwnedBundle make_large_64m(SplitMix64& rng) {
+    OwnedBundle b;
+    constexpr size_t kFileBytes = 8 * 1024 * 1024;
+    for (int i = 0; i < 8; ++i) {
+        std::vector<uint8_t> pay;
+        pay.reserve(kFileBytes);
+        append_mixed(rng, pay, kFileBytes, 200 + i);
+        char p[64];
+        std::snprintf(p, sizeof(p), "blobs/segment_%02d.bin", i);
+        b.add(p, kIfReg, 0644, kBaseMtime + i * 60, 0, 1, 1000 + i, 1, "", false, kFileBytes, std::move(pay));
+    }
+    b.finalize();
+    return b;
+}
+
+OwnedBundle make_incompressible_32m(SplitMix64& rng) {
+    OwnedBundle b;
+    constexpr size_t kFileBytes = 8 * 1024 * 1024;
+    for (int i = 0; i < 4; ++i) {
+        std::vector<uint8_t> pay;
+        append_random(rng, pay, kFileBytes);
+        char p[64];
+        std::snprintf(p, sizeof(p), "media/clip_%02d.mp4", i);
+        b.add(p, kIfReg, 0644, kBaseMtime + i * 60, 0, 1, 1500 + i, 1, "", false, kFileBytes, std::move(pay));
+    }
+    b.finalize();
+    return b;
+}
+
+OwnedBundle make_small_tree(SplitMix64& rng, size_t total_entries, bool long_paths, bool subsec, bool add_select_target) {
     OwnedBundle b;
     uint64_t ino = 2000;
     std::vector<std::string> regs;
@@ -207,7 +293,8 @@ OwnedBundle make_small_tree(SplitMix64& rng, bool long_paths, bool subsec) {
         }
     }
     static const char* const kExt[] = {"rs", "toml", "json", "txt"};
-    for (int idx = 0; b.specs.size() < 5000; ++idx) {
+    size_t limit = add_select_target ? (total_entries - 1) : total_entries;
+    for (int idx = 0; b.specs.size() < limit; ++idx) {
         int pkg = idx % 20, m = (idx / 20) % 10;
         uint32_t nsec = subsec ? static_cast<uint32_t>((static_cast<uint64_t>(idx) * 1047299ULL) % 1000000000ULL) : 0;
         int64_t mt = kBaseMtime + (idx % 100000);
@@ -232,6 +319,11 @@ OwnedBundle make_small_tree(SplitMix64& rng, bool long_paths, bool subsec) {
             regs.emplace_back(p);
             b.add(p, kIfReg, (idx % 17 == 0) ? 0755 : 0644, mt, nsec, 1, ino++, 1, "", false, sz, std::move(pay));
         }
+    }
+    if (add_select_target) {
+        std::vector<uint8_t> pay;
+        append_source(rng, pay, 4096, 99999);
+        b.add(kSelectTargetPath, kIfReg, 0644, kBaseMtime + 99999, 0, 1, ino++, 1, "", false, pay.size(), std::move(pay));
     }
     b.finalize();
     return b;
@@ -336,45 +428,9 @@ OwnedBundle make_flat_or_tree(SplitMix64& rng, const char* kind) {
                 next_ino++; idx += gn;
             }
         }
-    } else if (std::strcmp(kind, "disk_tree_1500") == 0) {
-        uint64_t ino = 70000;
-        for (int d = 0; d < 60; ++d) {
-            std::snprintf(p, sizeof(p), "sub_%02d/leaf_%02d", d / 10, d);
-            b.add(p, kIfDir, 0755, kBaseMtime + d, 0, 2, ino++, 1, "", false, 0, {});
-        }
-        std::vector<std::string> regs;
-        for (int i = 0; i < 1500; ++i) {
-            size_t sz = 512 + static_cast<size_t>(rng.next_range(0, 3072));
-            std::vector<uint8_t> pay; append_source(rng, pay, sz, 15000 + i);
-            std::snprintf(p, sizeof(p), "sub_%02d/leaf_%02d/file_%04d.txt", (i % 60) / 10, i % 60, i);
-            regs.emplace_back(p);
-            b.add(p, kIfReg, 0644, kBaseMtime + i, 0, 1, ino++, 1, "", false, sz, std::move(pay));
-        }
-        for (int s = 0; s < 40; ++s) {
-            std::snprintf(p, sizeof(p), "sub_%02d/leaf_%02d/sym_%02d.lnk", (s % 60) / 10, s % 60, s);
-            b.add(p, kIfLnk, 0777, kBaseMtime + 5000 + s, 0, 1, ino++, 1, "../../" + regs[(s * 17) % regs.size()], false, 0, {});
-        }
     }
     b.finalize();
     return b;
-}
-
-std::vector<uint8_t> read_bytes(const fs::path& path) {
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
-    if (!f) { std::fprintf(stderr, "Failed to open fixture: %s\n", path.c_str()); std::exit(1); }
-    std::streamsize sz = f.tellg();
-    f.seekg(0, std::ios::beg);
-    std::vector<uint8_t> buf(static_cast<size_t>(sz));
-    if (sz > 0 && !f.read(reinterpret_cast<char*>(buf.data()), sz)) std::exit(1);
-    return buf;
-}
-
-void write_bytes(const fs::path& path, const uint8_t* data, size_t len) {
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    if (!f || (len > 0 && !f.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(len)))) {
-        std::fprintf(stderr, "Failed to write fixture: %s\n", path.c_str());
-        std::exit(1);
-    }
 }
 
 void materialize_disk_tree(const fs::path& root, const OwnedBundle& b) {
@@ -404,6 +460,7 @@ void materialize_disk_tree(const fs::path& root, const OwnedBundle& b) {
 
 struct FixtureStore {
     fs::path root;
+    fs::path src_corpus_dir;
     std::map<std::string, OwnedBundle> bundles;
     std::map<std::string, std::vector<uint8_t>> archives;
     std::vector<ByteSlice> auto_slices, mt_gz_slices, mt_zip_slices;
@@ -415,12 +472,14 @@ struct FixtureStore {
                                                                   reinterpret_cast<const uint8_t*>(name.data()), name.size());
         SplitMix64 rng(seed);
         OwnedBundle b;
-        if (name == "large_stream") b = make_large_stream(rng);
-        else if (name == "small_tree_pax") b = make_small_tree(rng, true, true);
-        else if (name == "small_tree_ustar") b = make_small_tree(rng, false, false);
+        if (name == "src_tree") b = make_src_corpus(src_corpus_dir, false);
+        else if (name == "src_c_4m") b = make_src_corpus(src_corpus_dir, true);
+        else if (name == "large_64m") b = make_large_64m(rng);
+        else if (name == "incomp_32m") b = make_incompressible_32m(rng);
+        else if (name == "small_tree_20k") b = make_small_tree(rng, 20000, true, true, true);
+        else if (name == "small_tree_5k") b = make_small_tree(rng, 5000, false, false, false);
         else if (name == "sparse_pax") b = make_sparse_pax(rng);
         else if (name == "codec_8m") b = make_codec_corpus(rng, 8 * 1024 * 1024, 64);
-        else if (name == "codec_4m") b = make_codec_corpus(rng, 4 * 1024 * 1024, 32);
         else if (name == "heavy_codec_2m") b = make_codec_corpus(rng, 2 * 1024 * 1024, 16);
         else if (name == "mt_item_256k") b = make_codec_corpus(rng, 256 * 1024, 2);
         else b = make_flat_or_tree(rng, name.c_str());
@@ -468,10 +527,11 @@ private:
     size_t threshold_, remaining_, gen_;
 };
 
-enum class Kind { Read, Write, Autodetect, Match, LinkResolve, DiskRead, DiskExtract, MtRead };
+enum class Kind { Read, Write, Autodetect, Match, LinkResolve, DiskRead, DiskExtract, DiskCreate, MtRead };
 
 struct WorkloadDef {
     const char* name;
+    const char* tier;      // "core" or "extended"
     const char* scope;
     const char* category;
     Kind kind;
@@ -484,102 +544,122 @@ struct WorkloadDef {
     const char* meta;
 };
 
-static WorkloadDef WRead(const char* name, const char* scope, const char* cat, const char* arch,
-                         int iters, int warm, int fmode, const char* pass, int skip, int mtree, int sparse, const char* meta) {
-    return WorkloadDef{name, scope, cat, Kind::Read, arch, iters, warm, ReadSpec{fmode, pass, skip, mtree, sparse}, {}, 0, meta};
+static WorkloadDef WRead(const char* name, const char* tier, const char* scope, const char* cat, const char* arch,
+                         int iters, int warm, int fmode, const char* pass, int skip, int mtree, int sparse,
+                         size_t chunk_sz, const char* select_path, const char* meta) {
+    return WorkloadDef{name, tier, scope, cat, Kind::Read, arch, iters, warm,
+                       ReadSpec{fmode, pass, skip, mtree, sparse, chunk_sz, select_path}, {}, 0, meta};
 }
-static WorkloadDef WWrite(const char* name, const char* scope, const char* cat, const char* bundle,
+static WorkloadDef WWrite(const char* name, const char* tier, const char* scope, const char* cat, const char* bundle,
                           int iters, int warm, const char* fmt, const char* flt, const char* opts,
                           const char* pass, int allow_hl, int mtree, int sparse, const char* meta) {
-    return WorkloadDef{name, scope, cat, Kind::Write, bundle, iters, warm,
-                       ReadSpec{0, pass, 0, mtree, sparse}, WriteSpec{fmt, flt, opts, pass, allow_hl}, 0, meta};
+    return WorkloadDef{name, tier, scope, cat, Kind::Write, bundle, iters, warm,
+                       ReadSpec{0, pass, 0, mtree, sparse, 0, nullptr}, WriteSpec{fmt, flt, opts, pass, allow_hl}, 0, meta};
 }
-static WorkloadDef WMt(const char* name, const char* batch, int threads, const char* meta) {
-    return WorkloadDef{name, "multithreaded", "Multithreaded (1/4/8T)", Kind::MtRead, batch, 1, 1, {}, {}, threads, meta};
+static WorkloadDef WDiskCreate(const char* name, const char* src_dir, const char* fmt, const char* flt,
+                               const char* opts, const char* meta) {
+    return WorkloadDef{name, "core", "disk", "Disk I/O", Kind::DiskCreate, src_dir, 1, 1,
+                       ReadSpec{0, nullptr, 0, 0, 0, 0, nullptr}, WriteSpec{fmt, flt, opts, nullptr, 1}, 0, meta};
+}
+static WorkloadDef WDiskExtract(const char* name, const char* arch, const char* meta) {
+    return WorkloadDef{name, "core", "disk", "Disk I/O", Kind::DiskExtract, arch, 1, 1,
+                       ReadSpec{0, nullptr, 0, 0, 0, 0, nullptr}, {}, 0, meta};
+}
+static WorkloadDef WMtRead(const char* name, const char* batch, int threads, const char* meta) {
+    return WorkloadDef{name, "core", "multithreaded", "Multithreaded Scaling", Kind::MtRead, batch, 1, 1,
+                       ReadSpec{0, nullptr, 0, 0, 0, 0, nullptr}, {}, threads, meta};
 }
 
 static const std::vector<WorkloadDef>& workload_registry() {
     static const std::vector<WorkloadDef> kWorkloads = {
-        // Scope 1: Container & Archive Engine (Uncompressed / Store)
-        WWrite("tar_pax_write_large_32m", "container", "TAR Family", "large_stream",     1, 2, "pax", nullptr, nullptr, nullptr, 1, 0, 0, "32 MiB (8x4 MiB) PAX write"),
-        WRead ("tar_pax_read_large_32m",  "container", "TAR Family", "pax_large_32m.tar", 2, 2, 0, nullptr, 0, 0, 0, "32 MiB PAX read_data_block"),
-        WWrite("tar_pax_write_small_5k",  "container", "TAR Family", "small_tree_pax",   1, 2, "pax", nullptr, nullptr, nullptr, 1, 0, 0, "5,000-entry nested tree PAX write"),
-        WRead ("tar_pax_read_small_5k",   "container", "TAR Family", "pax_small_5k.tar", 2, 2, 0, nullptr, 0, 0, 0, "5,000-entry nested tree PAX read"),
-        WRead ("tar_pax_skip_small_5k",   "container", "TAR Family", "pax_small_5k.tar", 3, 2, 0, nullptr, 1, 0, 0, "5,000-entry header-only skip"),
-        WWrite("tar_ustar_write_5k",      "container", "TAR Family", "small_tree_ustar", 1, 2, "ustar", nullptr, nullptr, nullptr, 1, 0, 0, "5,000-entry USTAR write"),
-        WRead ("tar_ustar_read_5k",       "container", "TAR Family", "ustar_small_5k.tar", 2, 2, 0, nullptr, 0, 0, 0, "5,000-entry USTAR read"),
-        WWrite("tar_pax_sparse_write",    "container", "TAR Family", "sparse_pax",       2, 2, "pax", nullptr, nullptr, nullptr, 1, 0, 1, "32 MiB logical GNU sparse 1.0 write"),
-        WRead ("tar_pax_sparse_read",     "container", "TAR Family", "pax_sparse.tar",   4, 2, 0, nullptr, 0, 0, 1, "32 MiB logical GNU sparse 1.0 read"),
+        // ==================== CORE TIER (User-Facing Benchmarks) ====================
 
-        WWrite("zip_store_write_8m",        "container", "ZIP Uncompressed", "codec_8m",           2, 2, "zip", nullptr, "zip:compression=store", nullptr, 0, 0, 0, "8 MiB ZIP store write"),
-        WRead ("zip_store_read_stream_8m",  "container", "ZIP Uncompressed", "zip_store_8m.zip",   2, 2, 1, nullptr, 0, 0, 0, "8 MiB ZIP store streamable read"),
-        WRead ("zip_store_read_seek_8m",    "container", "ZIP Uncompressed", "zip_store_8m.zip",   2, 2, 2, nullptr, 0, 0, 0, "8 MiB ZIP store seekable read"),
-        WRead ("zip64_store_read_small_5k", "container", "ZIP Uncompressed", "zip64_store_5k.zip", 2, 2, 2, nullptr, 0, 0, 0, "5,000-entry ZIP64 store read"),
+        // 1. Uncompressed Containers (Cache-busting 64 MiB stream + 20k-file tree + sparse)
+        WWrite("tar_pax_write_64m",         "core", "container", "TAR Container", "large_64m",        1, 2, "pax", nullptr, nullptr, nullptr, 1, 0, 0, "64 MiB (8x8 MiB) PAX write"),
+        WRead ("tar_pax_read_64m",          "core", "container", "TAR Container", "pax_large_64m.tar", 2, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "64 MiB PAX read"),
+        WWrite("tar_pax_write_20k",         "core", "container", "TAR Container", "small_tree_20k",   1, 1, "pax", nullptr, nullptr, nullptr, 1, 0, 0, "20,000-entry nested tree PAX write"),
+        WRead ("tar_pax_read_20k",          "core", "container", "TAR Container", "pax_small_20k.tar", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "20,000-entry nested tree PAX read"),
+        WRead ("tar_pax_list_20k",          "core", "container", "TAR Container", "pax_small_20k.tar", 2, 2, 0, nullptr, 1, 0, 0, 0, nullptr, "20,000-entry header-only list/skip"),
+        WWrite("tar_pax_sparse_write",      "core", "container", "TAR Container", "sparse_pax",       2, 2, "pax", nullptr, nullptr, nullptr, 1, 0, 1, "32 MiB logical GNU sparse 1.0 write"),
+        WRead ("tar_pax_sparse_read",       "core", "container", "TAR Container", "pax_sparse.tar",   4, 2, 0, nullptr, 0, 0, 1, 0, nullptr, "32 MiB logical GNU sparse 1.0 read"),
+        WRead ("zip_store_read_seek_64m",   "core", "container", "ZIP Store",     "zip_store_64m.zip", 2, 2, 2, nullptr, 0, 0, 0, 0, nullptr, "64 MiB ZIP store seekable read"),
+        WRead ("zip_store_read_stream_64m", "core", "container", "ZIP Store",     "zip_store_64m.zip", 1, 2, 1, nullptr, 0, 0, 0, 0, nullptr, "64 MiB ZIP store streamable read"),
 
-        WWrite("cpio_newc_write_5k", "container", "Other Containers", "small_tree_ustar", 1, 2, "newc",    nullptr, nullptr, nullptr, 1, 0, 0, "5,000-entry CPIO newc write"),
-        WRead ("cpio_newc_read_5k",  "container", "Other Containers", "cpio_newc_5k.cpio", 2, 2, 0, nullptr, 0, 0, 0, "5,000-entry CPIO newc read"),
-        WWrite("ar_bsd_write_8m",    "container", "Other Containers", "ar_flat_8m",       2, 2, "arbsd",   nullptr, nullptr, nullptr, 0, 0, 0, "500-member (8 MiB) BSD ar write"),
-        WRead ("ar_bsd_read_8m",     "container", "Other Containers", "ar_bsd_8m.a",      2, 2, 0, nullptr, 0, 0, 0, "500-member (8 MiB) BSD ar read"),
-        WWrite("7zip_store_write_8m","container", "Other Containers", "codec_8m",         1, 2, "7zip",    nullptr, "7zip:compression=store", nullptr, 0, 0, 0, "8 MiB 7zip store write"),
-        WRead ("7zip_store_read_8m", "container", "Other Containers", "7zip_store_8m.7z", 2, 2, 0, nullptr, 0, 0, 0, "8 MiB 7zip store read"),
-        WWrite("iso9660_write_4m",   "container", "Other Containers", "iso_tree_4m",      1, 2, "iso9660", nullptr, "iso9660:rockridge,iso9660:joliet", nullptr, 0, 0, 0, "500-file (4 MiB) ISO9660 write"),
-        WRead ("iso9660_read_4m",    "container", "Other Containers", "iso9660_4m.iso",   2, 2, 0, nullptr, 0, 0, 0, "500-file (4 MiB) ISO9660 read"),
-        WWrite("mtree_write_5k",     "container", "Other Containers", "small_tree_ustar", 2, 2, "mtree",   nullptr, nullptr, nullptr, 0, 1, 0, "5,000-entry mtree manifest write"),
-        WRead ("mtree_read_5k",      "container", "Other Containers", "mtree_5k.mtree",   2, 2, 0, nullptr, 0, 1, 0, "5,000-entry mtree manifest read"),
-        WWrite("xar_none_write_4m",  "container", "Other Containers", "xar_tree_4m",      1, 2, "xar",     nullptr, "xar:compression=none", nullptr, 0, 0, 0, "4 MiB XAR (compression=none) write"),
-        WRead ("xar_none_read_4m",   "container", "Other Containers", "xar_none_4m.xar",  2, 2, 0, nullptr, 0, 0, 0, "4 MiB XAR (compression=none) read"),
-        WWrite("warc_write_4m",      "container", "Other Containers", "warc_4m",          2, 2, "warc",    nullptr, nullptr, nullptr, 0, 0, 0, "400-record (4 MiB) WARC write"),
-        WRead ("warc_read_4m",       "container", "Other Containers", "warc_4m.warc",     2, 2, 0, nullptr, 0, 0, 0, "400-record (4 MiB) WARC read"),
+        // 2. Compressed TAR (Real 20.3 MiB libarchive source tree + 3.7 MiB C/H subset + 32 MiB incompressible)
+        WWrite("targz_write_l6_src",        "core", "compression", "Compressed TAR", "src_tree",   1, 1, "pax", "gzip",  "gzip:compression-level=6,gzip:!timestamp", nullptr, 0, 0, 0, "20.3 MiB real source tree tar.gz write (level 6)"),
+        WRead ("targz_read_src",            "core", "compression", "Compressed TAR", "targz_src.tar.gz", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "20.3 MiB real source tree tar.gz read"),
+        WWrite("targz_write_incomp_32m",    "core", "compression", "Compressed TAR", "incomp_32m", 1, 1, "pax", "gzip",  "gzip:compression-level=6,gzip:!timestamp", nullptr, 0, 0, 0, "32 MiB incompressible tar.gz write (level 6)"),
+        WWrite("tarzst_write_l3_src",       "core", "compression", "Compressed TAR", "src_tree",   1, 2, "pax", "zstd",  "zstd:compression-level=3,zstd:threads=1", nullptr, 0, 0, 0, "20.3 MiB real source tree tar.zst write (level 3, 1T)"),
+        WRead ("tarzst_read_src",           "core", "compression", "Compressed TAR", "tarzst_src.tar.zst", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "20.3 MiB real source tree tar.zst read"),
+        WWrite("tarzst_write_incomp_32m",   "core", "compression", "Compressed TAR", "incomp_32m", 1, 2, "pax", "zstd",  "zstd:compression-level=3,zstd:threads=1", nullptr, 0, 0, 0, "32 MiB incompressible tar.zst write (level 3, 1T)"),
+        WWrite("tarxz_write_l6_src",        "core", "compression", "Compressed TAR", "src_c_4m",   1, 1, "pax", "xz",    "xz:compression-level=6,xz:threads=1", nullptr, 0, 0, 0, "3.7 MiB real C source tar.xz write (level 6, 1T)"),
+        WRead ("tarxz_read_src",            "core", "compression", "Compressed TAR", "tarxz_src.tar.xz", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "3.7 MiB real C source tar.xz read"),
+        WWrite("tarbz2_write_l9_src",       "core", "compression", "Compressed TAR", "src_c_4m",   1, 1, "pax", "bzip2", "bzip2:compression-level=9", nullptr, 0, 0, 0, "3.7 MiB real C source tar.bz2 write (level 9)"),
+        WRead ("tarbz2_read_src",           "core", "compression", "Compressed TAR", "tarbz2_src.tar.bz2", 1, 1, 0, nullptr, 0, 0, 0, 0, nullptr, "3.7 MiB real C source tar.bz2 read"),
+        WWrite("tarlz4_write_src",          "core", "compression", "Compressed TAR", "src_tree",   1, 2, "pax", "lz4",   "lz4:compression-level=1", nullptr, 0, 0, 0, "20.3 MiB real source tree tar.lz4 write"),
+        WRead ("tarlz4_read_src",           "core", "compression", "Compressed TAR", "tarlz4_src.tar.lz4", 2, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "20.3 MiB real source tree tar.lz4 read"),
 
-        // Scope 2: Streaming Compression Filters & Compressed Formats
-        WRead("targz_read_8m",     "compression", "Compressed TAR Read", "targz_8m.tar.gz",      1, 2, 0, nullptr, 0, 0, 0, "8 MiB tar.gz decompress"),
-        WRead("tarbz2_read_8m",    "compression", "Compressed TAR Read", "tarbz2_8m.tar.bz2",    1, 1, 0, nullptr, 0, 0, 0, "8 MiB tar.bz2 decompress"),
-        WRead("tarxz_read_2m",     "compression", "Compressed TAR Read", "tarxz_2m.tar.xz",      1, 2, 0, nullptr, 0, 0, 0, "2 MiB tar.xz decompress"),
-        WRead("tarzst_read_8m",    "compression", "Compressed TAR Read", "tarzst_8m.tar.zst",    2, 2, 0, nullptr, 0, 0, 0, "8 MiB tar.zst decompress"),
-        WRead("tarlz4_read_8m",    "compression", "Compressed TAR Read", "tarlz4_8m.tar.lz4",    4, 2, 0, nullptr, 0, 0, 0, "8 MiB tar.lz4 decompress"),
-        WRead("tarZ_read_8m",      "compression", "Compressed TAR Read", "tarZ_8m.tar.Z",        1, 2, 0, nullptr, 0, 0, 0, "8 MiB tar.Z (LZW) decompress"),
-        WRead("tarb64_read_8m",    "compression", "Compressed TAR Read", "tarb64_8m.tar.b64",    1, 2, 0, nullptr, 0, 0, 0, "8 MiB tar.b64 decode"),
-        WRead("targz_b64_read_8m", "compression", "Compressed TAR Read", "targz_b64_8m.tar.gz.b64", 1, 2, 0, nullptr, 0, 0, 0, "8 MiB stacked tar.gz.b64 read"),
+        // 3. ZIP & 7-Zip (Real corpus + selective extraction)
+        WWrite("zip_deflate_write_src",     "core", "compression", "ZIP & 7-Zip", "src_tree",   1, 1, "zip",  nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0, 0, 0, "20.3 MiB real source tree ZIP deflate write"),
+        WRead ("zip_deflate_read_src",      "core", "compression", "ZIP & 7-Zip", "zip_deflate_src.zip", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "20.3 MiB real source tree ZIP deflate read"),
+        WWrite("zip_zstd_write_src",        "core", "compression", "ZIP & 7-Zip", "src_tree",   1, 1, "zip",  nullptr, "zip:compression=zstd,zip:compression-level=3,zip:threads=1", nullptr, 0, 0, 0, "20.3 MiB real source tree ZIP zstd write"),
+        WRead ("zip_zstd_read_src",         "core", "compression", "ZIP & 7-Zip", "zip_zstd_src.zip", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "20.3 MiB real source tree ZIP zstd read"),
+        WWrite("zip_aes256_write_src",      "core", "compression", "ZIP & 7-Zip", "src_c_4m",   1, 1, "zip",  nullptr, "zip:compression=deflate,zip:compression-level=6,zip:encryption=aes256", kBenchPassphrase, 0, 0, 0, "3.7 MiB real C source ZIP AES-256 write"),
+        WRead ("zip_aes256_read_src",       "core", "compression", "ZIP & 7-Zip", "zip_aes256_src.zip", 1, 2, 0, kBenchPassphrase, 0, 0, 0, 0, nullptr, "3.7 MiB real C source ZIP AES-256 read"),
+        WRead ("zip_select_1_of_20k",       "core", "compression", "ZIP & 7-Zip", "zip_deflate_20k.zip", 2, 2, 2, nullptr, 0, 0, 0, 0, kSelectTargetPath, "Selective single-file extract from 20k-file ZIP"),
+        WWrite("7zip_lzma2_write_src",      "core", "compression", "ZIP & 7-Zip", "src_c_4m",   1, 1, "7zip", nullptr, "7zip:compression=lzma2,7zip:compression-level=6,7zip:threads=1", nullptr, 0, 0, 0, "3.7 MiB real C source 7z LZMA2 write"),
+        WRead ("7zip_lzma2_read_src",       "core", "compression", "ZIP & 7-Zip", "7zip_lzma2_src.7z", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "3.7 MiB real C source 7z LZMA2 read"),
 
-        WWrite("targz_write_l1_8m",  "compression", "Compressed TAR Write", "codec_8m",       1, 2, "pax", "gzip",      "gzip:compression-level=1,gzip:!timestamp", nullptr, 0, 0, 0, "8 MiB tar.gz write (level 1)"),
-        WWrite("targz_write_l6_8m",  "compression", "Compressed TAR Write", "codec_8m",       1, 1, "pax", "gzip",      "gzip:compression-level=6,gzip:!timestamp", nullptr, 0, 0, 0, "8 MiB tar.gz write (level 6)"),
-        WWrite("tarbz2_write_l9_8m", "compression", "Compressed TAR Write", "codec_8m",       1, 1, "pax", "bzip2",     "bzip2:compression-level=9", nullptr, 0, 0, 0, "8 MiB tar.bz2 write (level 9)"),
-        WWrite("tarxz_write_l1_2m",  "compression", "Compressed TAR Write", "heavy_codec_2m", 1, 1, "pax", "xz",        "xz:compression-level=1,xz:threads=1", nullptr, 0, 0, 0, "2 MiB tar.xz write (level 1, 1T)"),
-        WWrite("tarxz_write_l6_2m",  "compression", "Compressed TAR Write", "heavy_codec_2m", 1, 1, "pax", "xz",        "xz:compression-level=6,xz:threads=1", nullptr, 0, 0, 0, "2 MiB tar.xz write (level 6, 1T)"),
-        WWrite("tarzst_write_l1_8m", "compression", "Compressed TAR Write", "codec_8m",       1, 2, "pax", "zstd",      "zstd:compression-level=1,zstd:threads=1", nullptr, 0, 0, 0, "8 MiB tar.zst write (level 1, 1T)"),
-        WWrite("tarzst_write_l3_8m", "compression", "Compressed TAR Write", "codec_8m",       1, 2, "pax", "zstd",      "zstd:compression-level=3,zstd:threads=1", nullptr, 0, 0, 0, "8 MiB tar.zst write (level 3, 1T)"),
-        WWrite("tarlz4_write_8m",    "compression", "Compressed TAR Write", "codec_8m",       2, 2, "pax", "lz4",       "lz4:compression-level=1", nullptr, 0, 0, 0, "8 MiB tar.lz4 write (level 1)"),
-        WWrite("tarZ_write_8m",      "compression", "Compressed TAR Write", "codec_8m",       1, 2, "pax", "compress",  nullptr, nullptr, 0, 0, 0, "8 MiB tar.Z (LZW) write"),
-        WWrite("tarb64_write_8m",    "compression", "Compressed TAR Write", "codec_8m",       1, 2, "pax", "b64encode", nullptr, nullptr, 0, 0, 0, "8 MiB tar.b64 encode"),
+        // 4. Non-Seekable Chunked Streaming I/O (16 KiB pipe/callback chunks)
+        WRead("stream_targz_read_src",       "core", "streaming", "Chunked Streaming (16 KiB)", "targz_src.tar.gz",    1, 2, 0, nullptr, 0, 0, 0, kStreamChunkBytes, nullptr, "20.3 MiB non-seekable 16 KiB chunked tar.gz read"),
+        WRead("stream_tarzst_read_src",      "core", "streaming", "Chunked Streaming (16 KiB)", "tarzst_src.tar.zst",  1, 2, 0, nullptr, 0, 0, 0, kStreamChunkBytes, nullptr, "20.3 MiB non-seekable 16 KiB chunked tar.zst read"),
+        WRead("stream_zip_deflate_read_src", "core", "streaming", "Chunked Streaming (16 KiB)", "zip_deflate_src.zip", 1, 2, 1, nullptr, 0, 0, 0, kStreamChunkBytes, nullptr, "20.3 MiB non-seekable 16 KiB chunked streamable ZIP read"),
 
-        WWrite("zip_deflate_write_8m", "compression", "Compressed Formats", "codec_8m",       1, 1, "zip",  nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0, 0, 0, "8 MiB ZIP deflate write"),
-        WRead ("zip_deflate_read_8m",  "compression", "Compressed Formats", "zip_deflate_8m.zip", 1, 2, 0, nullptr, 0, 0, 0, "8 MiB ZIP deflate read"),
-        WWrite("zip_zstd_write_8m",    "compression", "Compressed Formats", "codec_8m",       1, 2, "zip",  nullptr, "zip:compression=zstd,zip:compression-level=3,zip:threads=1", nullptr, 0, 0, 0, "8 MiB ZIP zstd write"),
-        WRead ("zip_zstd_read_8m",     "compression", "Compressed Formats", "zip_zstd_8m.zip", 2, 2, 0, nullptr, 0, 0, 0, "8 MiB ZIP zstd read"),
-        WWrite("zip_aes256_write_4m",  "compression", "Compressed Formats", "codec_4m",       1, 1, "zip",  nullptr, "zip:compression=deflate,zip:compression-level=6,zip:encryption=aes256", kBenchPassphrase, 0, 0, 0, "4 MiB ZIP deflate + AES-256 write"),
-        WRead ("zip_aes256_read_4m",   "compression", "Compressed Formats", "zip_aes256_4m.zip", 1, 2, 0, kBenchPassphrase, 0, 0, 0, "4 MiB ZIP deflate + AES-256 read"),
-        WWrite("7zip_lzma2_write_2m",  "compression", "Compressed Formats", "heavy_codec_2m", 1, 1, "7zip", nullptr, "7zip:compression=lzma2,7zip:compression-level=6,7zip:threads=1", nullptr, 0, 0, 0, "2 MiB 7zip LZMA2 write"),
-        WRead ("7zip_lzma2_read_2m",   "compression", "Compressed Formats", "7zip_lzma2_2m.7z", 1, 2, 0, nullptr, 0, 0, 0, "2 MiB 7zip LZMA2 read"),
-        WWrite("7zip_ppmd_write_2m",   "compression", "Compressed Formats", "heavy_codec_2m", 1, 1, "7zip", nullptr, "7zip:compression=ppmd,7zip:compression-level=6", nullptr, 0, 0, 0, "2 MiB 7zip PPMd7 write"),
-        WRead ("7zip_ppmd_read_2m",    "compression", "Compressed Formats", "7zip_ppmd_2m.7z", 1, 2, 0, nullptr, 0, 0, 0, "2 MiB 7zip PPMd7 read"),
+        // 5. Multithreaded Compression & Parallel Decompression (1T baselines + 4T/8T)
+        WWrite("mt_tarzst_write_64m_1t", "core", "multithreaded", "Multithreaded Scaling", "large_64m", 1, 1, "pax", "zstd", "zstd:compression-level=3,zstd:threads=1", nullptr, 0, 0, 0, "64 MiB tar.zst write (1T baseline)"),
+        WWrite("mt_tarzst_write_64m_4t", "core", "multithreaded", "Multithreaded Scaling", "large_64m", 1, 1, "pax", "zstd", "zstd:compression-level=3,zstd:threads=4", nullptr, 0, 0, 0, "64 MiB tar.zst multithreaded write (4T)"),
+        WWrite("mt_tarzst_write_64m_8t", "core", "multithreaded", "Multithreaded Scaling", "large_64m", 1, 1, "pax", "zstd", "zstd:compression-level=3,zstd:threads=8", nullptr, 0, 0, 0, "64 MiB tar.zst multithreaded write (8T)"),
+        WMtRead("mt_targz_read_64_1t",   "mt_targz", 1, "64x256 KiB tar.gz parallel read (1T baseline)"),
+        WMtRead("mt_targz_read_64_4t",   "mt_targz", 4, "64x256 KiB tar.gz parallel read (4T)"),
+        WMtRead("mt_targz_read_64_8t",   "mt_targz", 8, "64x256 KiB tar.gz parallel read (8T)"),
+        WMtRead("mt_zip_read_64_1t",     "mt_zip",   1, "64x256 KiB ZIP deflate parallel read (1T baseline)"),
+        WMtRead("mt_zip_read_64_4t",     "mt_zip",   4, "64x256 KiB ZIP deflate parallel read (4T)"),
+        WMtRead("mt_zip_read_64_8t",     "mt_zip",   8, "64x256 KiB ZIP deflate parallel read (8T)"),
 
-        // Scope 3: Core Subsystems
-        {"autodetect_open_200",   "subsystems", "Core Subsystems", Kind::Autodetect,  "autodetect",        3, 2, {}, {}, 0, "200 cold format+filter auto-detect opens"},
-        {"match_glob_mtime_50k",  "subsystems", "Core Subsystems", Kind::Match,       "match_entries_50k", 1, 2, {}, {}, 0, "50k ArchiveMatch glob+mtime evals"},
-        {"linkresolver_tar_50k",  "subsystems", "Core Subsystems", Kind::LinkResolve, "link_entries_50k",  1, 2, {}, {}, 0, "50k LinkResolver (tar strategy)"},
-        {"linkresolver_newc_50k", "subsystems", "Core Subsystems", Kind::LinkResolve, "link_entries_50k",  1, 2, {}, {}, 1, "50k LinkResolver (newc deferred)"},
+        // 6. Real End-to-End Disk I/O (1,638 real files, 20.3 MiB libarchive source tree)
+        WDiskCreate ("disk_tar_create_src",     "src_disk_tree", "pax", nullptr, nullptr,                                    "Disk-to-disk .tar create (1,638 files, 20.3 MiB)"),
+        WDiskCreate ("disk_targz_create_src",   "src_disk_tree", "pax", "gzip",  "gzip:compression-level=6,gzip:!timestamp", "Disk-to-disk .tar.gz create (1,638 files, 20.3 MiB)"),
+        WDiskCreate ("disk_tarzst_create_src",  "src_disk_tree", "pax", "zstd",  "zstd:compression-level=3,zstd:threads=1",  "Disk-to-disk .tar.zst create (1,638 files, 20.3 MiB)"),
+        WDiskExtract("disk_tar_extract_src",    "tar_src.tar",        "Disk-to-disk .tar secure extract (1,638 files, 20.3 MiB)"),
+        WDiskExtract("disk_targz_extract_src",  "targz_src.tar.gz",   "Disk-to-disk .tar.gz secure extract (1,638 files, 20.3 MiB)"),
+        WDiskExtract("disk_tarzst_extract_src", "tarzst_src.tar.zst", "Disk-to-disk .tar.zst secure extract (1,638 files, 20.3 MiB)"),
+        WDiskExtract("disk_zip_extract_src",    "zip_deflate_src.zip","Disk-to-disk .zip secure extract (1,638 files, 20.3 MiB)"),
 
-        // Scope 4: Real Disk I/O
-        {"disk_read_tree_1500",     "disk", "Disk I/O", Kind::DiskRead,    "disk_tree",          1, 1, {}, {}, 0, "1,500-file ArchiveReadDisk tree walk"},
-        {"disk_write_extract_1500", "disk", "Disk I/O", Kind::DiskExtract, "disk_tree_1500.tar", 1, 1, {}, {}, 0, "1,500-file ArchiveWriteDisk secure extract"},
+        // ==================== EXTENDED TIER (Secondary Formats & Internal Subsystems) ====================
 
-        // Scope 5: Multithreaded Scaling (1/4/8T)
-        WMt("mt_targz_read_64_1t", "mt_targz", 1, "64x256 KiB tar.gz parallel read (1T)"),
-        WMt("mt_targz_read_64_4t", "mt_targz", 4, "64x256 KiB tar.gz parallel read (4T)"),
-        WMt("mt_targz_read_64_8t", "mt_targz", 8, "64x256 KiB tar.gz parallel read (8T)"),
-        WMt("mt_zip_read_64_1t",   "mt_zip",   1, "64x256 KiB ZIP deflate parallel read (1T)"),
-        WMt("mt_zip_read_64_4t",   "mt_zip",   4, "64x256 KiB ZIP deflate parallel read (4T)"),
-        WMt("mt_zip_read_64_8t",   "mt_zip",   8, "64x256 KiB ZIP deflate parallel read (8T)"),
+        WWrite("cpio_newc_write_5k",  "extended", "extended_formats", "Secondary & Legacy Formats", "small_tree_5k", 1, 2, "newc",    nullptr, nullptr, nullptr, 1, 0, 0, "5,000-entry CPIO newc write"),
+        WRead ("cpio_newc_read_5k",   "extended", "extended_formats", "Secondary & Legacy Formats", "cpio_newc_5k.cpio", 2, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "5,000-entry CPIO newc read"),
+        WWrite("ar_bsd_write_8m",     "extended", "extended_formats", "Secondary & Legacy Formats", "ar_flat_8m",    2, 2, "arbsd",   nullptr, nullptr, nullptr, 0, 0, 0, "500-member (8 MiB) BSD ar write"),
+        WRead ("ar_bsd_read_8m",      "extended", "extended_formats", "Secondary & Legacy Formats", "ar_bsd_8m.a",   2, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "500-member (8 MiB) BSD ar read"),
+        WWrite("iso9660_write_4m",    "extended", "extended_formats", "Secondary & Legacy Formats", "iso_tree_4m",   1, 2, "iso9660", nullptr, "iso9660:rockridge,iso9660:joliet", nullptr, 0, 0, 0, "500-file (4 MiB) ISO9660 write"),
+        WRead ("iso9660_read_4m",     "extended", "extended_formats", "Secondary & Legacy Formats", "iso9660_4m.iso",2, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "500-file (4 MiB) ISO9660 read"),
+        WWrite("mtree_write_5k",      "extended", "extended_formats", "Secondary & Legacy Formats", "small_tree_5k", 2, 2, "mtree",   nullptr, nullptr, nullptr, 0, 1, 0, "5,000-entry mtree manifest write"),
+        WRead ("mtree_read_5k",       "extended", "extended_formats", "Secondary & Legacy Formats", "mtree_5k.mtree",2, 2, 0, nullptr, 0, 1, 0, 0, nullptr, "5,000-entry mtree manifest read"),
+        WWrite("xar_none_write_4m",   "extended", "extended_formats", "Secondary & Legacy Formats", "xar_tree_4m",   1, 2, "xar",     nullptr, "xar:compression=none", nullptr, 0, 0, 0, "4 MiB XAR write"),
+        WRead ("xar_none_read_4m",    "extended", "extended_formats", "Secondary & Legacy Formats", "xar_none_4m.xar",2,2, 0, nullptr, 0, 0, 0, 0, nullptr, "4 MiB XAR read"),
+        WWrite("warc_write_4m",       "extended", "extended_formats", "Secondary & Legacy Formats", "warc_4m",       2, 2, "warc",    nullptr, nullptr, nullptr, 0, 0, 0, "400-record (4 MiB) WARC write"),
+        WRead ("warc_read_4m",        "extended", "extended_formats", "Secondary & Legacy Formats", "warc_4m.warc",  2, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "400-record (4 MiB) WARC read"),
+        WWrite("tarZ_write_8m",       "extended", "extended_formats", "Secondary & Legacy Formats", "codec_8m",      1, 2, "pax",     "compress",  nullptr, nullptr, 0, 0, 0, "8 MiB tar.Z (LZW) write"),
+        WRead ("tarZ_read_8m",        "extended", "extended_formats", "Secondary & Legacy Formats", "tarZ_8m.tar.Z", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "8 MiB tar.Z (LZW) read"),
+        WWrite("tarb64_write_8m",     "extended", "extended_formats", "Secondary & Legacy Formats", "codec_8m",      1, 2, "pax",     "b64encode", nullptr, nullptr, 0, 0, 0, "8 MiB tar.b64 encode"),
+        WRead ("tarb64_read_8m",      "extended", "extended_formats", "Secondary & Legacy Formats", "tarb64_8m.tar.b64", 1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "8 MiB tar.b64 decode"),
+        WWrite("7zip_ppmd_write_2m",  "extended", "extended_formats", "Secondary & Legacy Formats", "heavy_codec_2m",1, 1, "7zip",    nullptr, "7zip:compression=ppmd,7zip:compression-level=6", nullptr, 0, 0, 0, "2 MiB 7zip PPMd7 write"),
+        WRead ("7zip_ppmd_read_2m",   "extended", "extended_formats", "Secondary & Legacy Formats", "7zip_ppmd_2m.7z",1, 2, 0, nullptr, 0, 0, 0, 0, nullptr, "2 MiB 7zip PPMd7 read"),
+
+        {"autodetect_open_200",   "extended", "subsystems", "Internal Subsystems", Kind::Autodetect,  "autodetect",        3, 2, {}, {}, 0, "200 cold format+filter auto-detect opens"},
+        {"match_glob_mtime_50k",  "extended", "subsystems", "Internal Subsystems", Kind::Match,       "match_entries_50k", 1, 2, {}, {}, 0, "50k ArchiveMatch glob+mtime evals"},
+        {"linkresolver_tar_50k",  "extended", "subsystems", "Internal Subsystems", Kind::LinkResolve, "link_entries_50k",  1, 2, {}, {}, 0, "50k LinkResolver (tar strategy)"},
+        {"linkresolver_newc_50k", "extended", "subsystems", "Internal Subsystems", Kind::LinkResolve, "link_entries_50k",  1, 2, {}, {}, 1, "50k LinkResolver (newc deferred)"},
     };
     return kWorkloads;
 }
@@ -596,18 +676,16 @@ std::string json_escape(const std::string& s) {
     return out;
 }
 
-static constexpr size_t kWriteBufCap = 64ULL * 1024ULL * 1024ULL;
-
 std::vector<uint8_t> make_write_buf() {
     std::vector<uint8_t> buf(kWriteBufCap, 0);
-    for (size_t i = 0; i < buf.size(); i += 4096) buf[i] = 0;
+    for (size_t i = 0; i < kWriteBufCap; i += 4096) buf[i] = 0;
     return buf;
 }
 
-int generate_canonical_archives(const fs::path& fixtures_dir) {
+int generate_canonical_archives(const fs::path& fixtures_dir, const fs::path& src_corpus_dir) {
     const EngineVTable* c_eng = libarchive_c_engine_vtable();
     auto out_buf = make_write_buf();
-    FixtureStore store{fixtures_dir, {}, {}, {}, {}, {}};
+    FixtureStore store{fixtures_dir, src_corpus_dir, {}, {}, {}, {}, {}};
     fs::path adir = fixtures_dir / "archives";
     fs::create_directories(adir);
 
@@ -618,39 +696,38 @@ int generate_canonical_archives(const fs::path& fixtures_dir) {
         write_bytes(adir / filename, out_buf.data(), used);
     };
 
-    emit("pax_large_32m.tar",   "large_stream",     {"pax", nullptr, nullptr, nullptr, 1});
-    emit("pax_small_5k.tar",    "small_tree_pax",   {"pax", nullptr, nullptr, nullptr, 1});
-    emit("ustar_small_5k.tar",  "small_tree_ustar", {"ustar", nullptr, nullptr, nullptr, 1});
-    emit("pax_sparse.tar",      "sparse_pax",       {"pax", nullptr, nullptr, nullptr, 1});
-    emit("zip_store_8m.zip",    "codec_8m",         {"zip", nullptr, "zip:compression=store", nullptr, 0});
-    emit("zip64_store_5k.zip",  "small_tree_pax",   {"zip", nullptr, "zip:compression=store,zip:zip64", nullptr, 0});
-    emit("cpio_newc_5k.cpio",   "small_tree_ustar", {"newc", nullptr, nullptr, nullptr, 1});
-    emit("ar_bsd_8m.a",         "ar_flat_8m",       {"arbsd", nullptr, nullptr, nullptr, 0});
-    emit("7zip_store_8m.7z",    "codec_8m",         {"7zip", nullptr, "7zip:compression=store", nullptr, 0});
-    emit("iso9660_4m.iso",      "iso_tree_4m",      {"iso9660", nullptr, "iso9660:rockridge,iso9660:joliet", nullptr, 0});
-    emit("mtree_5k.mtree",      "small_tree_ustar", {"mtree", nullptr, nullptr, nullptr, 0});
-    emit("xar_none_4m.xar",     "xar_tree_4m",      {"xar", nullptr, "xar:compression=none", nullptr, 0});
-    emit("warc_4m.warc",        "warc_4m",          {"warc", nullptr, nullptr, nullptr, 0});
+    // Core archives
+    emit("pax_large_64m.tar",   "large_64m",      {"pax", nullptr, nullptr, nullptr, 1});
+    emit("pax_small_20k.tar",   "small_tree_20k", {"pax", nullptr, nullptr, nullptr, 1});
+    emit("pax_sparse.tar",      "sparse_pax",     {"pax", nullptr, nullptr, nullptr, 1});
+    emit("zip_store_64m.zip",   "large_64m",      {"zip", nullptr, "zip:compression=store", nullptr, 0});
+    emit("tar_src.tar",         "src_tree",       {"pax", nullptr, nullptr, nullptr, 0});
+    emit("targz_src.tar.gz",    "src_tree",       {"pax", "gzip",  "gzip:compression-level=6,gzip:!timestamp", nullptr, 0});
+    emit("tarzst_src.tar.zst",  "src_tree",       {"pax", "zstd",  "zstd:compression-level=3,zstd:threads=1", nullptr, 0});
+    emit("tarxz_src.tar.xz",    "src_c_4m",       {"pax", "xz",    "xz:compression-level=6,xz:threads=1", nullptr, 0});
+    emit("tarbz2_src.tar.bz2",  "src_c_4m",       {"pax", "bzip2", "bzip2:compression-level=9", nullptr, 0});
+    emit("tarlz4_src.tar.lz4",  "src_tree",       {"pax", "lz4",   "lz4:compression-level=1", nullptr, 0});
+    emit("zip_deflate_src.zip", "src_tree",       {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0});
+    emit("zip_zstd_src.zip",    "src_tree",       {"zip", nullptr, "zip:compression=zstd,zip:compression-level=3,zip:threads=1", nullptr, 0});
+    emit("zip_aes256_src.zip",  "src_c_4m",       {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6,zip:encryption=aes256", kBenchPassphrase, 0});
+    emit("zip_deflate_20k.zip", "small_tree_20k", {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0});
+    emit("7zip_lzma2_src.7z",   "src_c_4m",       {"7zip", nullptr, "7zip:compression=lzma2,7zip:compression-level=6,7zip:threads=1", nullptr, 0});
+    emit("mt_targz_item.tar.gz","mt_item_256k",   {"pax", "gzip",  "gzip:compression-level=6,gzip:!timestamp", nullptr, 0});
+    emit("mt_zip_item.zip",     "mt_item_256k",   {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0});
 
-    emit("targz_8m.tar.gz",         "codec_8m",       {"pax", "gzip", "gzip:compression-level=6,gzip:!timestamp", nullptr, 0});
-    emit("tarbz2_8m.tar.bz2",       "codec_8m",       {"pax", "bzip2", "bzip2:compression-level=9", nullptr, 0});
-    emit("tarxz_2m.tar.xz",         "heavy_codec_2m", {"pax", "xz", "xz:compression-level=6,xz:threads=1", nullptr, 0});
-    emit("tarzst_8m.tar.zst",       "codec_8m",       {"pax", "zstd", "zstd:compression-level=3,zstd:threads=1", nullptr, 0});
-    emit("tarlz4_8m.tar.lz4",       "codec_8m",       {"pax", "lz4", "lz4:compression-level=1", nullptr, 0});
-    emit("tarZ_8m.tar.Z",           "codec_8m",       {"pax", "compress", nullptr, nullptr, 0});
-    emit("tarb64_8m.tar.b64",       "codec_8m",       {"pax", "b64encode", nullptr, nullptr, 0});
-    emit("targz_b64_8m.tar.gz.b64", "codec_8m",       {"pax", "gzip,b64encode", "gzip:compression-level=6,gzip:!timestamp", nullptr, 0});
-    emit("zip_deflate_8m.zip",      "codec_8m",       {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0});
-    emit("zip_zstd_8m.zip",         "codec_8m",       {"zip", nullptr, "zip:compression=zstd,zip:compression-level=3,zip:threads=1", nullptr, 0});
-    emit("zip_aes256_4m.zip",       "codec_4m",       {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6,zip:encryption=aes256", kBenchPassphrase, 0});
-    emit("7zip_lzma2_2m.7z",        "heavy_codec_2m", {"7zip", nullptr, "7zip:compression=lzma2,7zip:compression-level=6,7zip:threads=1", nullptr, 0});
-    emit("7zip_ppmd_2m.7z",         "heavy_codec_2m", {"7zip", nullptr, "7zip:compression=ppmd,7zip:compression-level=6", nullptr, 0});
-    emit("disk_tree_1500.tar",      "disk_tree_1500", {"pax", nullptr, nullptr, nullptr, 1});
-    emit("mt_targz_item.tar.gz",    "mt_item_256k",   {"pax", "gzip", "gzip:compression-level=6,gzip:!timestamp", nullptr, 0});
-    emit("mt_zip_item.zip",         "mt_item_256k",   {"zip", nullptr, "zip:compression=deflate,zip:compression-level=6", nullptr, 0});
+    // Extended archives
+    emit("cpio_newc_5k.cpio",   "small_tree_5k",  {"newc", nullptr, nullptr, nullptr, 1});
+    emit("ar_bsd_8m.a",         "ar_flat_8m",     {"arbsd", nullptr, nullptr, nullptr, 0});
+    emit("iso9660_4m.iso",      "iso_tree_4m",    {"iso9660", nullptr, "iso9660:rockridge,iso9660:joliet", nullptr, 0});
+    emit("mtree_5k.mtree",      "small_tree_5k",  {"mtree", nullptr, nullptr, nullptr, 0});
+    emit("xar_none_4m.xar",     "xar_tree_4m",    {"xar", nullptr, "xar:compression=none", nullptr, 0});
+    emit("warc_4m.warc",        "warc_4m",        {"warc", nullptr, nullptr, nullptr, 0});
+    emit("tarZ_8m.tar.Z",       "codec_8m",       {"pax", "compress",  nullptr, nullptr, 0});
+    emit("tarb64_8m.tar.b64",   "codec_8m",       {"pax", "b64encode", nullptr, nullptr, 0});
+    emit("7zip_ppmd_2m.7z",     "heavy_codec_2m", {"7zip", nullptr, "7zip:compression=ppmd,7zip:compression-level=6", nullptr, 0});
 
     // 4 mini prototype archives for autodetect batch
-    EntryList ustar = store.bundle("small_tree_ustar");
+    EntryList ustar = store.bundle("small_tree_5k");
     EntrySpec mini[2];
     size_t found = 0;
     for (size_t i = 0; i < ustar.count && found < 2; ++i) {
@@ -668,16 +745,16 @@ int generate_canonical_archives(const fs::path& fixtures_dir) {
         write_bytes(adir / fname, out_buf.data(), used);
     }
 
-    materialize_disk_tree(fixtures_dir / "disk_tree", store.owned_bundle("disk_tree_1500"));
-    std::fprintf(stderr, "[gen] Generated canonical archives and disk_tree in %s\n", fixtures_dir.c_str());
+    materialize_disk_tree(fixtures_dir / "src_disk_tree", store.owned_bundle("src_tree"));
+    std::fprintf(stderr, "[gen] Generated canonical archives and src_disk_tree in %s\n", fixtures_dir.c_str());
     return 0;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string engine_name = "c", fixtures_dir, filter;
-    bool smoke = false, gen_archives = false, print_version = false;
+    std::string engine_name = "c", fixtures_dir, src_corpus_dir, filter, suite = "core";
+    bool smoke = false, gen_archives = false, print_version = false, rss_probe = false;
     int override_samples = -1, override_warmup = -1;
 
     for (int i = 1; i < argc; ++i) {
@@ -688,8 +765,11 @@ int main(int argc, char** argv) {
         };
         if (a == "--engine") engine_name = next_val("--engine");
         else if (a == "--fixtures") fixtures_dir = next_val("--fixtures");
+        else if (a == "--src-corpus") src_corpus_dir = next_val("--src-corpus");
         else if (a == "--filter") filter = next_val("--filter");
+        else if (a == "--suite") suite = next_val("--suite");
         else if (a == "--smoke") smoke = true;
+        else if (a == "--rss-probe") rss_probe = true;
         else if (a == "--generate-archives") gen_archives = true;
         else if (a == "--print-version") print_version = true;
         else if (a == "--samples") override_samples = std::atoi(next_val("--samples").c_str());
@@ -708,14 +788,50 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (fixtures_dir.empty()) { std::fprintf(stderr, "Missing --fixtures <dir>\n"); return 2; }
-    if (gen_archives) return generate_canonical_archives(fs::path(fixtures_dir));
+    if (src_corpus_dir.empty()) src_corpus_dir = (fs::path(fixtures_dir).parent_path() / ".baseline" / "libarchive").string();
+    if (gen_archives) return generate_canonical_archives(fs::path(fixtures_dir), fs::path(src_corpus_dir));
 
-    FixtureStore store{fs::path(fixtures_dir), {}, {}, {}, {}, {}};
-    auto out_buf = make_write_buf();
+    FixtureStore store{fs::path(fixtures_dir), fs::path(src_corpus_dir), {}, {}, {}, {}, {}};
+    std::vector<uint8_t> out_buf;
+    auto ensure_out_buf = [&]() {
+        if (out_buf.empty()) out_buf = make_write_buf();
+    };
     size_t out_used = 0;
     const EngineVTable* verifier_eng = libarchive_c_engine_vtable();
     fs::path scratch_root = fs::path(fixtures_dir).parent_path() / "scratch";
     fs::create_directories(scratch_root);
+
+    if (rss_probe) {
+        for (const auto& w : workload_registry()) {
+            if (std::string(w.name) != filter) continue;
+            EngineChecksum tmp{};
+            uint64_t sink = 0;
+            if (w.kind == Kind::Read) {
+                auto arch = store.archive(w.input_name);
+                sink ^= eng->read_archive(arch, &w.rspec, 0, &tmp);
+            } else if (w.kind == Kind::DiskExtract) {
+                fs::path ext_dir = scratch_root / (std::string("rss_ext_") + engine_name);
+                std::error_code ec;
+                fs::remove_all(ext_dir, ec);
+                fs::create_directories(ext_dir);
+                std::string ap = (store.root / "archives" / w.input_name).string();
+                sink ^= eng->disk_extract(ap.c_str(), ext_dir.c_str(), 0, &tmp);
+                fs::remove_all(ext_dir, ec);
+            } else if (w.kind == Kind::DiskCreate) {
+                std::string sd = (store.root / w.input_name).string();
+                std::string op = (scratch_root / (std::string("rss_create_") + engine_name + ".out")).string();
+                sink ^= eng->disk_create(sd.c_str(), op.c_str(), &w.wspec, 0, &tmp);
+                std::error_code ec;
+                fs::remove(op, ec);
+            }
+            do_not_optimize(sink);
+            std::cout << "{\"engine\":\"" << engine_name << "\",\"workload\":\"" << w.name
+                      << "\",\"peak_rss_kib\":" << peak_rss_kib() << "}\n";
+            return 0;
+        }
+        std::fprintf(stderr, "RSS probe workload not found: %s\n", filter.c_str());
+        return 2;
+    }
 
     std::cout << "{\n  \"engine\": \"" << engine_name << "\",\n"
               << "  \"version\": \"" << json_escape(eng->version()) << "\",\n"
@@ -724,6 +840,7 @@ int main(int argc, char** argv) {
 
     bool first_record = true;
     for (const auto& w : workload_registry()) {
+        if (suite == "core" && std::strcmp(w.tier, "core") != 0 && filter.empty()) continue;
         if (!filter.empty() && std::string(w.name).find(filter) == std::string::npos) continue;
 
         int iters = smoke ? 1 : w.iters;
@@ -734,17 +851,29 @@ int main(int argc, char** argv) {
         EngineChecksum chk{};
         uint64_t sink = 0;
 
+        if (w.kind == Kind::Write) ensure_out_buf();
+
         if (w.kind != Kind::MtRead) {
             void* match_prep = (w.kind == Kind::Match) ? eng->match_prepare(store.bundle(w.input_name)) : nullptr;
-            std::string disk_dir = (w.kind == Kind::DiskRead) ? (store.root / w.input_name).string() : std::string();
+            std::string disk_dir = (w.kind == Kind::DiskRead || w.kind == Kind::DiskCreate)
+                                       ? (store.root / w.input_name).string()
+                                       : std::string();
+            std::string arch_path = (w.kind == Kind::DiskExtract)
+                                        ? (store.root / "archives" / w.input_name).string()
+                                        : std::string();
 
             auto run_one = [&](bool verify, EngineChecksum* out_chk) -> double {
                 fs::path ext_dir;
+                fs::path create_out;
                 if (w.kind == Kind::DiskExtract) {
                     ext_dir = scratch_root / (std::string("ext_") + engine_name);
                     std::error_code ec;
                     fs::remove_all(ext_dir, ec);
                     fs::create_directories(ext_dir);
+                } else if (w.kind == Kind::DiskCreate) {
+                    create_out = scratch_root / (std::string("create_") + engine_name + ".out");
+                    std::error_code ec;
+                    fs::remove(create_out, ec);
                 }
                 auto t0 = Clock::now();
                 for (int it = 0; it < iters; ++it) {
@@ -764,13 +893,35 @@ int main(int argc, char** argv) {
                         case Kind::DiskRead:
                             sink ^= eng->disk_read(disk_dir.c_str(), v, &tmp); break;
                         case Kind::DiskExtract:
-                            sink ^= eng->disk_extract(store.archive(w.input_name), ext_dir.c_str(), v, &tmp); break;
+                            sink ^= eng->disk_extract(arch_path.c_str(), ext_dir.c_str(), v, &tmp); break;
+                        case Kind::DiskCreate:
+                            sink ^= eng->disk_create(disk_dir.c_str(), create_out.c_str(), &w.wspec, v, &tmp); break;
                         case Kind::MtRead: break;
                     }
                     if (v && out_chk) *out_chk = tmp;
                 }
                 auto t1 = Clock::now();
                 if (w.kind == Kind::DiskExtract) { std::error_code ec; fs::remove_all(ext_dir, ec); }
+                if (w.kind == Kind::DiskCreate) {
+                    if (verify && out_chk) {
+                        // Cross-engine C verification that created archive file decodes cleanly.
+                        auto created_bytes = read_bytes(create_out);
+                        EngineChecksum wire_chk{};
+                        verifier_eng->read_archive(ByteSlice{created_bytes.data(), created_bytes.size()},
+                                                   &w.rspec, 1, &wire_chk);
+                        if (wire_chk.entry_count != out_chk->entry_count ||
+                            wire_chk.logical_bytes != out_chk->logical_bytes) {
+                            std::fprintf(stderr, "DiskCreate cross-decode mismatch for %s: wrote (%lld, %lld) vs C read (%lld, %lld)\n",
+                                         w.name, static_cast<long long>(out_chk->entry_count),
+                                         static_cast<long long>(out_chk->logical_bytes),
+                                         static_cast<long long>(wire_chk.entry_count),
+                                         static_cast<long long>(wire_chk.logical_bytes));
+                            std::exit(1);
+                        }
+                    }
+                    std::error_code ec;
+                    fs::remove(create_out, ec);
+                }
                 return std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(iters);
             };
 
@@ -845,9 +996,10 @@ int main(int argc, char** argv) {
         do_not_optimize(sink);
         if (!first_record) std::cout << ",\n";
         first_record = false;
-        std::cout << "    {\"name\":\"" << w.name << "\",\"scope\":\"" << w.scope
-                  << "\",\"category\":\"" << w.category << "\",\"meta\":\"" << json_escape(w.meta)
-                  << "\",\"is_write\":" << (w.kind == Kind::Write ? "true" : "false")
+        std::cout << "    {\"name\":\"" << w.name << "\",\"tier\":\"" << w.tier
+                  << "\",\"scope\":\"" << w.scope << "\",\"category\":\"" << w.category
+                  << "\",\"meta\":\"" << json_escape(w.meta)
+                  << "\",\"is_write\":" << ((w.kind == Kind::Write || w.kind == Kind::DiskCreate) ? "true" : "false")
                   << ",\"iters\":" << iters << ",\"entry_count\":" << chk.entry_count
                   << ",\"logical_bytes\":" << chk.logical_bytes << ",\"output_bytes\":" << chk.output_bytes
                   << ",\"digest_u64\":" << chk.digest_u64 << ",\"samples_ms\":[";

@@ -4,6 +4,7 @@
 //! the `libarchive-rs` workspace remains 100% `#![forbid(unsafe_code)]`.
 
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::io::{self, Read};
 use std::path::Path;
 use std::slice;
 use std::sync::OnceLock;
@@ -93,6 +94,8 @@ pub struct ReadSpec {
     pub skip_data: c_int,
     pub is_mtree: c_int,
     pub is_sparse: c_int,
+    pub chunk_size: usize,
+    pub select_path: *const c_char,
 }
 
 #[repr(C)]
@@ -126,7 +129,15 @@ pub struct EngineVTable {
     pub match_destroy: extern "C" fn(*mut c_void),
     pub linkresolve: extern "C" fn(EntryList, c_int, c_int, *mut EngineChecksum) -> u64,
     pub disk_read: extern "C" fn(*const c_char, c_int, *mut EngineChecksum) -> u64,
-    pub disk_extract: extern "C" fn(ByteSlice, *const c_char, c_int, *mut EngineChecksum) -> u64,
+    pub disk_extract:
+        extern "C" fn(*const c_char, *const c_char, c_int, *mut EngineChecksum) -> u64,
+    pub disk_create: extern "C" fn(
+        *const c_char,
+        *const c_char,
+        *const WriteSpec,
+        c_int,
+        *mut EngineChecksum,
+    ) -> u64,
 }
 
 // SAFETY: EngineVTable holds only function pointers and static C string pointers.
@@ -203,6 +214,26 @@ fn populate_entry(e: &mut ArchiveEntry, s: &EntrySpec, allow_hardlink: bool) {
     }
 }
 
+struct ChunkedSliceReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    chunk_size: usize,
+}
+
+impl Read for ChunkedSliceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.data.len() {
+            return Ok(0);
+        }
+        let take = (self.data.len() - self.pos)
+            .min(self.chunk_size)
+            .min(buf.len());
+        buf[..take].copy_from_slice(&self.data[self.pos..self.pos + take]);
+        self.pos += take;
+        Ok(take)
+    }
+}
+
 extern "C" fn rust_read_archive(
     bytes: ByteSlice,
     spec_ptr: *const ReadSpec,
@@ -212,6 +243,7 @@ extern "C" fn rust_read_archive(
     let spec = unsafe { &*spec_ptr };
     let data = unsafe { bytes.as_slice() };
     let verify_b = verify != 0;
+    let select_path = unsafe { opt_cstr(spec.select_path) }.map(str::as_bytes);
 
     let mut reader = ArchiveReader::new();
     reader.support_filter_all().expect("support_filter_all");
@@ -233,7 +265,16 @@ extern "C" fn rust_read_archive(
     if let Some(pass) = unsafe { opt_cstr(spec.passphrase) } {
         reader.add_passphrase(pass).expect("add_passphrase");
     }
-    reader.open_memory(data).expect("open_memory");
+    if spec.chunk_size > 0 {
+        let cr = ChunkedSliceReader {
+            data,
+            pos: 0,
+            chunk_size: spec.chunk_size,
+        };
+        reader.open_reader(cr).expect("open_reader");
+    } else {
+        reader.open_memory(data).expect("open_memory");
+    }
 
     let mut entry = ArchiveEntry::new();
     let mut sink: u64 = 0;
@@ -247,8 +288,15 @@ extern "C" fn rust_read_archive(
         .expect("next_header_into")
         != ArchiveStatus::Eof
     {
-        entry_count += 1;
         let p = entry.pathname_bytes().unwrap_or(&[]);
+        if let Some(target) = select_path {
+            if p != target {
+                reader.read_data_skip().expect("select read_data_skip");
+                continue;
+            }
+        }
+
+        entry_count += 1;
         let ftype = entry.filetype() & AE_IFMT;
         let esize = entry.size();
 
@@ -297,6 +345,9 @@ extern "C" fn rust_read_archive(
                     }
                 }
             }
+        }
+        if select_path.is_some() {
+            break;
         }
     }
 
@@ -631,17 +682,23 @@ extern "C" fn rust_disk_read(
 }
 
 extern "C" fn rust_disk_extract(
-    tar_bytes: ByteSlice,
+    archive_path: *const c_char,
     scratch_dir: *const c_char,
     verify: c_int,
     out: *mut EngineChecksum,
 ) -> u64 {
+    let arch_str = unsafe { opt_cstr(archive_path) }.expect("archive_path");
     let dir_str = unsafe { opt_cstr(scratch_dir) }.expect("scratch_dir");
     let mut reader = ArchiveReader::new();
-    reader.support_format_tar().expect("extract support_tar");
     reader
-        .open_memory(unsafe { tar_bytes.as_slice() })
-        .expect("extract open_memory");
+        .support_filter_all()
+        .expect("extract support_filter_all");
+    reader
+        .support_format_all()
+        .expect("extract support_format_all");
+    reader
+        .open_filename(Some(Path::new(arch_str)), 65536)
+        .expect("extract open_filename");
 
     let mut ext = ArchiveWriteDisk::in_dir(Path::new(dir_str)).expect("extract in_dir");
     ext.set_options(ExtractFlags::from_bits_retain(
@@ -703,6 +760,123 @@ extern "C" fn rust_disk_extract(
     sink ^ (entry_count as u64)
 }
 
+extern "C" fn rust_disk_create(
+    src_dir: *const c_char,
+    out_archive_path: *const c_char,
+    spec_ptr: *const WriteSpec,
+    verify: c_int,
+    out: *mut EngineChecksum,
+) -> u64 {
+    let dir_str = unsafe { opt_cstr(src_dir) }.expect("src_dir");
+    let out_str = unsafe { opt_cstr(out_archive_path) }.expect("out_archive_path");
+    let spec = unsafe { &*spec_ptr };
+    let format_name = unsafe { opt_cstr(spec.format_name) }.expect("format_name");
+
+    let mut prefix = dir_str.to_owned();
+    if !prefix.ends_with('/') {
+        prefix.push('/');
+    }
+
+    let mut disk = ArchiveReadDisk::new();
+    disk.set_symlink_physical()
+        .expect("disk_create symlink_physical");
+    disk.set_behavior(ReadDiskFlags::from_bits_retain(
+        ARCHIVE_READDISK_NO_ACL | ARCHIVE_READDISK_NO_XATTR | ARCHIVE_READDISK_NO_FFLAGS,
+    ))
+    .expect("disk_create behavior");
+    disk.open(Path::new(dir_str)).expect("disk_create open");
+
+    let mut writer = ArchiveWriter::new();
+    write_set_format_by_name(&mut writer, format_name).expect("disk_create set_format");
+    if let Some(csv) = unsafe { opt_cstr(spec.filters_csv) } {
+        for f in csv.split(',').filter(|s| !s.is_empty()) {
+            writer
+                .add_filter_by_name(f)
+                .expect("disk_create add_filter");
+        }
+    }
+    if let Some(opts) = unsafe { opt_cstr(spec.options_str) } {
+        writer
+            .set_options(Some(opts))
+            .expect("disk_create set_options");
+    }
+    writer
+        .open_filename(Some(Path::new(out_str)))
+        .expect("disk_create open_filename");
+
+    let mut entry = ArchiveEntry::new();
+    let mut entry_count: i64 = 0;
+    let mut logical_bytes: i64 = 0;
+    let mut fold_xor: u64 = 0;
+    let mut sink: u64 = 0;
+
+    while disk
+        .next_header_into(&mut entry)
+        .expect("disk_create next_header")
+        != ArchiveStatus::Eof
+    {
+        disk.descend().expect("disk_create descend");
+        let p = entry.pathname_bytes().unwrap_or(&[]);
+        if p == dir_str.as_bytes() || p == prefix.as_bytes() {
+            continue;
+        }
+        let rel = p.strip_prefix(prefix.as_bytes()).unwrap_or(p).to_vec();
+        entry.set_pathname_bytes(&rel);
+
+        writer
+            .write_header(&entry)
+            .expect("disk_create write_header");
+        entry_count += 1;
+        let ftype = entry.filetype() & AE_IFMT;
+        let mut eh = fnv1a_init();
+        if verify != 0 {
+            eh = fnv1a_bytes(eh, &rel);
+            eh = fnv1a_u64(eh, u64::from(ftype));
+        }
+        if ftype == AE_IFREG {
+            while let Some((chunk, _off)) = disk
+                .read_data_block()
+                .expect("disk_create read_data_block")
+            {
+                if !chunk.is_empty() {
+                    writer
+                        .write_data_all(chunk)
+                        .expect("disk_create write_data_all");
+                    logical_bytes += chunk.len() as i64;
+                    if verify != 0 {
+                        eh = fnv1a_bytes(eh, chunk);
+                    } else {
+                        sink = sink.wrapping_add(chunk.len() as u64);
+                    }
+                }
+            }
+        }
+        writer
+            .finish_entry()
+            .expect("disk_create finish_entry");
+        if verify != 0 {
+            fold_xor ^= eh;
+        }
+    }
+
+    writer.close().expect("disk_create write close");
+    disk.close().expect("disk_create disk close");
+
+    let out_bytes = std::fs::metadata(out_str)
+        .map(|m| m.len() as i64)
+        .unwrap_or(0);
+
+    if verify != 0 {
+        if let Some(o) = unsafe { out.as_mut() } {
+            o.entry_count = entry_count;
+            o.logical_bytes = logical_bytes;
+            o.output_bytes = out_bytes;
+            o.digest_u64 = fold_xor;
+        }
+    }
+    sink ^ (out_bytes as u64)
+}
+
 static RUST_VERSION_CSTR: OnceLock<CString> = OnceLock::new();
 static RUST_DETAILS_CSTR: OnceLock<CString> = OnceLock::new();
 
@@ -730,6 +904,7 @@ static RUST_ENGINE_VTABLE: EngineVTable = EngineVTable {
     linkresolve: rust_linkresolve,
     disk_read: rust_disk_read,
     disk_extract: rust_disk_extract,
+    disk_create: rust_disk_create,
 };
 
 #[no_mangle]
