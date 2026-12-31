@@ -281,6 +281,12 @@ pub trait ReadFilter: Send {
     /// Pull the next decompressed chunk into `dst`. Returns `Ok(0)` on EOF.
     fn read(&mut self, dst: &mut [u8]) -> ArchiveResult<usize>;
 
+    /// Optional preferred output chunk size for [`crate::filters::chain::FilterNode`]
+    /// when default filter limits are used (e.g., 128 KiB for Zstandard).
+    fn preferred_chunk_size(&self) -> Option<usize> {
+        None
+    }
+
     /// Returns `true` if this filter supports optimized skipping.
     fn can_skip(&self) -> bool {
         false
