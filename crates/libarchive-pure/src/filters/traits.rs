@@ -329,10 +329,40 @@ pub trait ReadFilter: Send {
     }
 
     /// Optional zero-copy view of `[start..start + len]` within an in-memory
-    /// source.
+    /// source or filter-owned output buffer.
     fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
         let _ = (start, len);
         None
+    }
+
+    /// Returns `true` if this filter maintains an internal decoded block buffer
+    /// that [`crate::filters::chain::FilterNode`] can borrow directly without
+    /// copying through `FilterNode::buf` (mirroring libarchive's
+    /// `ssize_t (*read)(filter, const void **p)`).
+    fn supports_borrowed_output(&self) -> bool {
+        false
+    }
+
+    /// Borrow the unread portion of this filter's internal output buffer.
+    fn buffered_slice(&self) -> &[u8] {
+        &[]
+    }
+
+    /// Current start offset of [`Self::buffered_slice`] inside this filter's
+    /// internal output buffer (passed to [`Self::slice_at`] after consumption).
+    fn buffered_offset(&self) -> usize {
+        0
+    }
+
+    /// Decode the next block into this filter's internal output buffer,
+    /// returning the number of newly produced bytes (`0` at EOF).
+    fn refill_buffered(&mut self) -> ArchiveResult<usize> {
+        Ok(0)
+    }
+
+    /// Advance this filter's internal output buffer cursor by `n` bytes.
+    fn consume_buffered(&mut self, n: usize) {
+        let _ = n;
     }
 }
 

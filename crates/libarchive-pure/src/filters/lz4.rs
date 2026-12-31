@@ -381,62 +381,122 @@ fn read_some_exact<R: Read>(source: &mut R, buf: &mut [u8]) -> ArchiveResult<usi
     Ok(filled)
 }
 
-fn read_exact_or_truncated<R: Read>(source: &mut R, buf: &mut [u8]) -> ArchiveResult<()> {
-    let got = read_some_exact(source, buf)?;
-    if got < buf.len() {
-        return Err(ArchiveError::fatal(
-            ARCHIVE_ERRNO_MISC,
-            "truncated lz4 input",
-        ));
+/// Byte source abstraction allowing [`Lz4Decoder`] to borrow compressed blocks
+/// zero-copy from a [`FilterNode`] while still supporting arbitrary [`Read`]ers.
+trait Lz4BlockSource {
+    fn read_some(&mut self, buf: &mut [u8]) -> ArchiveResult<usize>;
+    fn read_exact_or_eof(&mut self, buf: &mut [u8]) -> ArchiveResult<()> {
+        let got = self.read_some(buf)?;
+        if got < buf.len() {
+            return Err(ArchiveError::fatal(
+                ARCHIVE_ERRNO_MISC,
+                "truncated lz4 input",
+            ));
+        }
+        Ok(())
     }
-    Ok(())
+    /// Optional zero-copy peek of `len` bytes. Returns `Ok(None)` when the
+    /// source does not support zero-copy block peeking (falling back to `in_buf`).
+    fn peek_block(&mut self, _len: usize) -> ArchiveResult<Option<&[u8]>> {
+        Ok(None)
+    }
+    /// Consume `len` bytes previously borrowed via [`Self::peek_block`].
+    fn consume_block(&mut self, _len: usize) -> ArchiveResult<()> {
+        Ok(())
+    }
+    /// Skip `remaining` bytes without copying into a caller buffer.
+    fn skip_exact(&mut self, mut remaining: u64) -> ArchiveResult<()> {
+        let mut scratch = [0u8; SKIP_SCRATCH_SIZE];
+        while remaining > 0 {
+            let want = (remaining as usize).min(scratch.len());
+            let got = self.read_some(&mut scratch[..want])?;
+            if got < want {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_MISC,
+                    "Malformed lz4 data",
+                ));
+            }
+            remaining -= got as u64;
+        }
+        Ok(())
+    }
 }
 
-fn skip_exact_or_malformed<R: Read>(source: &mut R, mut remaining: u64) -> ArchiveResult<()> {
-    let mut scratch = [0u8; SKIP_SCRATCH_SIZE];
-    while remaining > 0 {
-        let want = (remaining as usize).min(scratch.len());
-        let got = read_some_exact(source, &mut scratch[..want])?;
-        if got < want {
+struct ReadAdapter<R>(R);
+
+impl<R: Read> Lz4BlockSource for ReadAdapter<R> {
+    #[inline]
+    fn read_some(&mut self, buf: &mut [u8]) -> ArchiveResult<usize> {
+        read_some_exact(&mut self.0, buf)
+    }
+}
+
+impl Lz4BlockSource for Box<FilterNode<'_>> {
+    #[inline]
+    fn read_some(&mut self, buf: &mut [u8]) -> ArchiveResult<usize> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = self.read_into(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        Ok(filled)
+    }
+
+    #[inline]
+    fn peek_block(&mut self, len: usize) -> ArchiveResult<Option<&[u8]>> {
+        if len > self.max_peek_bytes() {
+            return Ok(None);
+        }
+        match self.peek_exact(len)? {
+            Some(slice) => Ok(Some(&slice[..len])),
+            None => Err(ArchiveError::fatal(
+                ARCHIVE_ERRNO_MISC,
+                "truncated lz4 input",
+            )),
+        }
+    }
+
+    #[inline]
+    fn consume_block(&mut self, len: usize) -> ArchiveResult<()> {
+        self.consume(len as u64)?;
+        Ok(())
+    }
+
+    #[inline]
+    fn skip_exact(&mut self, remaining: u64) -> ArchiveResult<()> {
+        let skipped = self.skip(remaining)?;
+        if skipped < remaining {
             return Err(ArchiveError::fatal(
                 ARCHIVE_ERRNO_MISC,
                 "Malformed lz4 data",
             ));
         }
-        remaining -= got as u64;
+        Ok(())
     }
-    Ok(())
 }
 
-/// Reusable streaming LZ4 decoder supporting standard frames (independent and
-/// dependent blocks, block/content `xxHash32` checksums, content size), legacy
-/// frames (`0x184C2102`), skippable frames (`0x184D2A50..=0x184D2A5F`), and
-/// concatenated mixed streams over any [`std::io::Read`].
-pub struct Lz4Decoder<R: Read> {
-    source: R,
+/// Core LZ4 frame decoder state shared between [`Lz4Decoder`] (over `Read`)
+/// and zero-copy [`Lz4ReadFilter`] (over [`FilterNode`]).
+struct Lz4DecoderCore<S> {
+    source: S,
     stage: DecodeStage,
     flags: FrameFlags,
     eof: bool,
-    /// Optional 4-byte lookahead pushed back when a legacy stream ends upon
-    /// encountering the next frame's magic number.
     pending_magic: Option<u32>,
-    /// Input buffer reused for reading compressed/uncompressed blocks.
     in_buf: Vec<u8>,
-    /// Output buffer holding the currently decoded block.
     out_buf: Vec<u8>,
     out_pos: usize,
     out_len: usize,
-    /// 64 KiB sliding prefix dictionary for linked/dependent blocks.
     prefix_dict: Vec<u8>,
-    /// Running stream content `xxHash32` hasher when `C.Checksum` is set.
     xxh32: Option<XxHash32>,
-    /// Total decoded bytes in the active standard frame (for `C.Size` check).
     frame_decoded_bytes: u64,
 }
 
-impl<R: Read> Lz4Decoder<R> {
-    /// Wrap `source` in a streaming LZ4 standard + legacy frame decoder.
-    pub fn new(source: R) -> Self {
+impl<S: Lz4BlockSource> Lz4DecoderCore<S> {
+    fn new(source: S) -> Self {
         Self {
             source,
             stage: DecodeStage::SelectStream,
@@ -453,38 +513,12 @@ impl<R: Read> Lz4Decoder<R> {
         }
     }
 
-    /// Borrow the underlying reader.
-    #[inline]
-    pub fn get_ref(&self) -> &R {
-        &self.source
-    }
-
-    /// Mutably borrow the underlying reader.
-    #[inline]
-    pub fn get_mut(&mut self) -> &mut R {
-        &mut self.source
-    }
-
-    /// Consume the decoder and return the underlying reader.
-    #[inline]
-    pub fn into_inner(self) -> R {
-        self.source
-    }
-
     fn read_default_descriptor(&mut self) -> ArchiveResult<()> {
         let mut head = [0u8; 2];
-        read_exact_or_truncated(&mut self.source, &mut head)?;
+        self.source.read_exact_or_eof(&mut head)?;
 
         let flag = head[0];
-        // Version must be 01.
-        if (flag & 0xC0) != (1 << 6) {
-            return Err(ArchiveError::fatal(
-                ARCHIVE_ERRNO_MISC,
-                "malformed lz4 data",
-            ));
-        }
-        // Reserved bit 1 must be 0.
-        if (flag & 0x02) != 0 {
+        if (flag & 0xC0) != (1 << 6) || (flag & 0x02) != 0 {
             return Err(ArchiveError::fatal(
                 ARCHIVE_ERRNO_MISC,
                 "malformed lz4 data",
@@ -498,7 +532,6 @@ impl<R: Read> Lz4Decoder<R> {
         let has_dict_id = (flag & 0x01) != 0;
 
         let bd = head[1];
-        // Reserved bits in BD must be 0.
         if (bd & 0x8F) != 0 {
             return Err(ArchiveError::fatal(
                 ARCHIVE_ERRNO_MISC,
@@ -513,14 +546,14 @@ impl<R: Read> Lz4Decoder<R> {
         };
         let block_maximum_size = block_size_enum.bytes();
 
-        // Full descriptor bytes for header checksum: FLG + BD + [C.Size(8)] + [DictID(4)] + HC(1)
         let mut desc = [0u8; 15];
         desc[0] = flag;
         desc[1] = bd;
         let mut desc_len = 2usize;
 
         let expected_content_size = if has_stream_size {
-            read_exact_or_truncated(&mut self.source, &mut desc[desc_len..desc_len + 8])?;
+            self.source
+                .read_exact_or_eof(&mut desc[desc_len..desc_len + 8])?;
             let size = le64(&desc[desc_len..desc_len + 8]);
             desc_len += 8;
             Some(size)
@@ -529,13 +562,13 @@ impl<R: Read> Lz4Decoder<R> {
         };
 
         if has_dict_id {
-            read_exact_or_truncated(&mut self.source, &mut desc[desc_len..desc_len + 4])?;
+            self.source
+                .read_exact_or_eof(&mut desc[desc_len..desc_len + 4])?;
             desc_len += 4;
         }
 
-        // Read 1-byte header checksum (HC) and verify via libarchive-crypto xxHash32.
         let mut hc_buf = [0u8; 1];
-        read_exact_or_truncated(&mut self.source, &mut hc_buf)?;
+        self.source.read_exact_or_eof(&mut hc_buf)?;
         let expected_hc = ((xxhash32(&desc[..desc_len], 0) >> 8) & 0xFF) as u8;
         if hc_buf[0] != expected_hc {
             return Err(ArchiveError::fatal(
@@ -562,20 +595,69 @@ impl<R: Read> Lz4Decoder<R> {
         Ok(())
     }
 
-    /// Decode the next block of a standard LZ4 frame into `self.out_buf`.
-    ///
-    /// Returns `Ok(true)` if a non-empty block was decoded, or `Ok(false)` when
-    /// the frame's EndMark was reached and verified (transitioning back to `SelectStream`).
+    fn decode_block_payload(
+        &mut self,
+        payload: &[u8],
+        is_uncompressed: bool,
+        expected_block_cksum: Option<u32>,
+    ) -> ArchiveResult<bool> {
+        let block_size = payload.len();
+        if let Some(expected) = expected_block_cksum {
+            let actual = xxhash32(payload, 0);
+            if expected != actual {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_MISC,
+                    "malformed lz4 data",
+                ));
+            }
+        }
+
+        if is_uncompressed {
+            if self.out_buf.len() < block_size {
+                self.out_buf.resize(block_size, 0);
+            }
+            self.out_buf[..block_size].copy_from_slice(payload);
+            self.out_pos = 0;
+            self.out_len = block_size;
+            if !self.flags.block_independence {
+                update_prefix_dict(&mut self.prefix_dict, &self.out_buf[..block_size]);
+            }
+        } else {
+            let max_out = self.flags.block_maximum_size;
+            if self.out_buf.len() < max_out {
+                self.out_buf.resize(max_out, 0);
+            }
+            let decoded_len = if self.flags.block_independence {
+                decompress_into(payload, &mut self.out_buf[..max_out])
+            } else {
+                decompress_into_with_dict(payload, &mut self.out_buf[..max_out], &self.prefix_dict)
+            }
+            .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "lz4 decompression failed"))?;
+
+            if !self.flags.block_independence {
+                update_prefix_dict(&mut self.prefix_dict, &self.out_buf[..decoded_len]);
+            }
+            self.out_pos = 0;
+            self.out_len = decoded_len;
+        }
+
+        if let Some(ref mut hasher) = self.xxh32 {
+            hasher.update(&self.out_buf[..self.out_len]);
+        }
+        self.frame_decoded_bytes = self.frame_decoded_bytes.saturating_add(self.out_len as u64);
+
+        Ok(self.out_len > 0)
+    }
+
     fn decode_default_block(&mut self) -> ArchiveResult<bool> {
         let mut hdr_buf = [0u8; 4];
-        read_exact_or_truncated(&mut self.source, &mut hdr_buf)?;
+        self.source.read_exact_or_eof(&mut hdr_buf)?;
         let raw_size = le32(&hdr_buf);
 
-        // EndMark (0x00000000): finish this frame.
         if raw_size == 0 {
             if self.flags.stream_checksum {
                 let mut sum_buf = [0u8; 4];
-                read_exact_or_truncated(&mut self.source, &mut sum_buf)?;
+                self.source.read_exact_or_eof(&mut sum_buf)?;
                 let expected = le32(&sum_buf);
                 let actual = self.xxh32.take().map_or(0, XxHash32::finalize);
                 if expected != actual {
@@ -606,72 +688,80 @@ impl<R: Read> Lz4Decoder<R> {
             ));
         }
 
-        // Read block payload (and optional 4-byte block checksum).
-        self.in_buf.resize(block_size, 0);
-        read_exact_or_truncated(&mut self.source, &mut self.in_buf[..block_size])?;
-
-        if self.flags.block_checksum {
-            let mut cksum_buf = [0u8; 4];
-            read_exact_or_truncated(&mut self.source, &mut cksum_buf)?;
-            let expected = le32(&cksum_buf);
-            let actual = xxhash32(&self.in_buf[..block_size], 0);
-            if expected != actual {
-                return Err(ArchiveError::fatal(
-                    ARCHIVE_ERRNO_MISC,
-                    "malformed lz4 data",
-                ));
-            }
-        }
-
-        if is_uncompressed {
-            if self.out_buf.len() < block_size {
-                self.out_buf.resize(block_size, 0);
-            }
-            self.out_buf[..block_size].copy_from_slice(&self.in_buf[..block_size]);
-            self.out_pos = 0;
-            self.out_len = block_size;
-            if !self.flags.block_independence {
-                update_prefix_dict(&mut self.prefix_dict, &self.out_buf[..block_size]);
-            }
-        } else {
-            let max_out = self.flags.block_maximum_size;
-            if self.out_buf.len() < max_out {
-                self.out_buf.resize(max_out, 0);
-            }
-            let decoded_len = if self.flags.block_independence {
-                decompress_into(&self.in_buf[..block_size], &mut self.out_buf[..max_out])
+        let total_peek = block_size + if self.flags.block_checksum { 4 } else { 0 };
+        if let Some(peeked) = self.source.peek_block(total_peek)? {
+            let payload = &peeked[..block_size];
+            let expected_cksum = if self.flags.block_checksum {
+                Some(le32(&peeked[block_size..block_size + 4]))
             } else {
-                decompress_into_with_dict(
-                    &self.in_buf[..block_size],
-                    &mut self.out_buf[..max_out],
-                    &self.prefix_dict,
-                )
+                None
+            };
+            // Decode directly from the zero-copy peeked slice into `self.out_buf`.
+            if let Some(expected) = expected_cksum {
+                if xxhash32(payload, 0) != expected {
+                    return Err(ArchiveError::fatal(
+                        ARCHIVE_ERRNO_MISC,
+                        "malformed lz4 data",
+                    ));
+                }
             }
-            .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "lz4 decompression failed"))?;
-
+            let decoded_len = if is_uncompressed {
+                if self.out_buf.len() < block_size {
+                    self.out_buf.resize(block_size, 0);
+                }
+                self.out_buf[..block_size].copy_from_slice(payload);
+                block_size
+            } else {
+                let max_out = self.flags.block_maximum_size;
+                if self.out_buf.len() < max_out {
+                    self.out_buf.resize(max_out, 0);
+                }
+                if self.flags.block_independence {
+                    decompress_into(payload, &mut self.out_buf[..max_out])
+                } else {
+                    decompress_into_with_dict(
+                        payload,
+                        &mut self.out_buf[..max_out],
+                        &self.prefix_dict,
+                    )
+                }
+                .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "lz4 decompression failed"))?
+            };
+            self.source.consume_block(total_peek)?;
             if !self.flags.block_independence {
                 update_prefix_dict(&mut self.prefix_dict, &self.out_buf[..decoded_len]);
             }
             self.out_pos = 0;
             self.out_len = decoded_len;
+            if let Some(ref mut hasher) = self.xxh32 {
+                hasher.update(&self.out_buf[..decoded_len]);
+            }
+            self.frame_decoded_bytes = self.frame_decoded_bytes.saturating_add(decoded_len as u64);
+            return Ok(decoded_len > 0);
         }
 
-        if let Some(ref mut hasher) = self.xxh32 {
-            hasher.update(&self.out_buf[..self.out_len]);
+        // Fallback for non-peekable `std::io::Read` sources.
+        if self.in_buf.len() < block_size {
+            self.in_buf.resize(block_size, 0);
         }
-        self.frame_decoded_bytes = self.frame_decoded_bytes.saturating_add(self.out_len as u64);
-
-        Ok(self.out_len > 0)
+        self.source
+            .read_exact_or_eof(&mut self.in_buf[..block_size])?;
+        let expected_cksum = if self.flags.block_checksum {
+            let mut cksum_buf = [0u8; 4];
+            self.source.read_exact_or_eof(&mut cksum_buf)?;
+            Some(le32(&cksum_buf))
+        } else {
+            None
+        };
+        let in_buf = std::mem::take(&mut self.in_buf);
+        let res = self.decode_block_payload(&in_buf[..block_size], is_uncompressed, expected_cksum);
+        self.in_buf = in_buf;
+        res
     }
 
-    /// Decode the next block of a legacy LZ4 stream (`0x184C2102`).
-    ///
-    /// Returns `Ok(true)` if decoded bytes are ready in `self.out_buf`, or
-    /// `Ok(false)` if the legacy stream has ended (possibly leaving the next
-    /// frame's 4-byte magic in `self.pending_magic`).
     fn decode_legacy_block(&mut self) -> ArchiveResult<bool> {
         let mut size_buf = [0u8; 4];
-        let got = read_some_exact(&mut self.source, &mut size_buf)?;
+        let got = self.source.read_some(&mut size_buf)?;
         if got < 4 {
             if self.stage == DecodeStage::LegacyStart || got > 0 {
                 return Err(ArchiveError::fatal(
@@ -685,8 +775,6 @@ impl<R: Read> Lz4Decoder<R> {
 
         let compressed = le32(&size_buf) as usize;
         if compressed > LEGACY_MAX_COMPRESSED_SIZE {
-            // Reached the magic number of a subsequent concatenated frame (or
-            // unrecognized trailing data). Push it back for SelectStream.
             self.pending_magic = Some(le32(&size_buf));
             self.stage = DecodeStage::SelectStream;
             return Ok(false);
@@ -699,33 +787,39 @@ impl<R: Read> Lz4Decoder<R> {
             return Ok(false);
         }
 
-        self.in_buf.resize(compressed, 0);
-        read_exact_or_truncated(&mut self.source, &mut self.in_buf[..compressed])?;
-
         if self.out_buf.len() < LZ4_LEGACY_BLOCK_SIZE {
             self.out_buf.resize(LZ4_LEGACY_BLOCK_SIZE, 0);
         }
-        let decoded_len = decompress_into(
-            &self.in_buf[..compressed],
-            &mut self.out_buf[..LZ4_LEGACY_BLOCK_SIZE],
-        )
-        .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "lz4 decompression failed"))?;
+        let decoded_len = if let Some(peeked) = self.source.peek_block(compressed)? {
+            let n = decompress_into(peeked, &mut self.out_buf[..LZ4_LEGACY_BLOCK_SIZE])
+                .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "lz4 decompression failed"))?;
+            self.source.consume_block(compressed)?;
+            n
+        } else {
+            if self.in_buf.len() < compressed {
+                self.in_buf.resize(compressed, 0);
+            }
+            self.source
+                .read_exact_or_eof(&mut self.in_buf[..compressed])?;
+            decompress_into(
+                &self.in_buf[..compressed],
+                &mut self.out_buf[..LZ4_LEGACY_BLOCK_SIZE],
+            )
+            .map_err(|_| ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "lz4 decompression failed"))?
+        };
 
         self.out_pos = 0;
         self.out_len = decoded_len;
         Ok(decoded_len > 0)
     }
 
-    /// Select the next stream frame (standard, legacy, skippable, or EOF/trailing data).
-    ///
-    /// Returns `Ok(true)` if a data-bearing frame was entered, or `Ok(false)` at EOF.
     fn select_next_stream(&mut self) -> ArchiveResult<bool> {
         loop {
             let magic = if let Some(m) = self.pending_magic.take() {
                 m
             } else {
                 let mut magic_buf = [0u8; 4];
-                let got = read_some_exact(&mut self.source, &mut magic_buf)?;
+                let got = self.source.read_some(&mut magic_buf)?;
                 if got < 4 {
                     self.eof = true;
                     return Ok(false);
@@ -741,7 +835,7 @@ impl<R: Read> Lz4Decoder<R> {
                 return Ok(true);
             } else if is_skippable_magic(magic) {
                 let mut len_buf = [0u8; 4];
-                let got = read_some_exact(&mut self.source, &mut len_buf)?;
+                let got = self.source.read_some(&mut len_buf)?;
                 if got < 4 {
                     return Err(ArchiveError::fatal(
                         ARCHIVE_ERRNO_MISC,
@@ -749,31 +843,25 @@ impl<R: Read> Lz4Decoder<R> {
                     ));
                 }
                 let skip_bytes = u64::from(le32(&len_buf));
-                skip_exact_or_malformed(&mut self.source, skip_bytes)?;
+                self.source.skip_exact(skip_bytes)?;
                 continue;
             } else {
-                // Match archive_read_support_filter_lz4.c: ignore unrecognized trailing data.
                 self.eof = true;
                 return Ok(false);
             }
         }
     }
 
-    /// Read decompressed bytes into `dst`, returning `Ok(0)` at EOF.
-    pub fn read_archive(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
-        if dst.is_empty() || self.eof {
+    /// Decode the next non-empty block into `self.out_buf`, returning the
+    /// number of newly available bytes (`0` at EOF).
+    fn refill_block(&mut self) -> ArchiveResult<usize> {
+        if self.eof {
             return Ok(0);
         }
-
+        if self.out_pos < self.out_len {
+            return Ok(self.out_len - self.out_pos);
+        }
         loop {
-            if self.out_pos < self.out_len {
-                let avail = self.out_len - self.out_pos;
-                let take = avail.min(dst.len());
-                dst[..take].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + take]);
-                self.out_pos += take;
-                return Ok(take);
-            }
-
             match self.stage {
                 DecodeStage::SelectStream => {
                     if !self.select_next_stream()? {
@@ -781,13 +869,71 @@ impl<R: Read> Lz4Decoder<R> {
                     }
                 }
                 DecodeStage::DefaultBlock => {
-                    let _ = self.decode_default_block()?;
+                    if self.decode_default_block()? {
+                        return Ok(self.out_len);
+                    }
                 }
                 DecodeStage::LegacyStart | DecodeStage::LegacyBlock => {
-                    let _ = self.decode_legacy_block()?;
+                    if self.decode_legacy_block()? {
+                        return Ok(self.out_len);
+                    }
                 }
             }
         }
+    }
+
+    fn read_archive(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
+        if dst.is_empty() || self.eof {
+            return Ok(0);
+        }
+        if self.out_pos == self.out_len && self.refill_block()? == 0 {
+            return Ok(0);
+        }
+        let avail = self.out_len - self.out_pos;
+        let take = avail.min(dst.len());
+        dst[..take].copy_from_slice(&self.out_buf[self.out_pos..self.out_pos + take]);
+        self.out_pos += take;
+        Ok(take)
+    }
+}
+
+/// Reusable streaming LZ4 decoder supporting standard frames (independent and
+/// dependent blocks, block/content `xxHash32` checksums, content size), legacy
+/// frames (`0x184C2102`), skippable frames (`0x184D2A50..=0x184D2A5F`), and
+/// concatenated mixed streams over any [`std::io::Read`].
+pub struct Lz4Decoder<R: Read> {
+    core: Lz4DecoderCore<ReadAdapter<R>>,
+}
+
+impl<R: Read> Lz4Decoder<R> {
+    /// Wrap `source` in a streaming LZ4 standard + legacy frame decoder.
+    pub fn new(source: R) -> Self {
+        Self {
+            core: Lz4DecoderCore::new(ReadAdapter(source)),
+        }
+    }
+
+    /// Borrow the underlying reader.
+    #[inline]
+    pub fn get_ref(&self) -> &R {
+        &self.core.source.0
+    }
+
+    /// Mutably borrow the underlying reader.
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut R {
+        &mut self.core.source.0
+    }
+
+    /// Consume the decoder and return the underlying reader.
+    #[inline]
+    pub fn into_inner(self) -> R {
+        self.core.source.0
+    }
+
+    /// Read decompressed bytes into `dst`, returning `Ok(0)` at EOF.
+    pub fn read_archive(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
+        self.core.read_archive(dst)
     }
 }
 
@@ -799,14 +945,14 @@ impl<R: Read> Read for Lz4Decoder<R> {
 
 /// Streaming LZ4 read filter layer (`ARCHIVE_FILTER_LZ4`).
 pub struct Lz4ReadFilter<'a> {
-    decoder: Lz4Decoder<Box<FilterNode<'a>>>,
+    core: Lz4DecoderCore<Box<FilterNode<'a>>>,
 }
 
 impl<'a> Lz4ReadFilter<'a> {
     /// Wrap an upstream [`FilterNode`] in a streaming LZ4 decompressor.
     pub fn new(upstream: Box<FilterNode<'a>>) -> Self {
         Self {
-            decoder: Lz4Decoder::new(upstream),
+            core: Lz4DecoderCore::new(upstream),
         }
     }
 }
@@ -823,11 +969,40 @@ impl ReadFilter for Lz4ReadFilter<'_> {
     }
 
     fn read(&mut self, dst: &mut [u8]) -> ArchiveResult<usize> {
-        self.decoder.read_archive(dst)
+        self.core.read_archive(dst)
+    }
+
+    #[inline]
+    fn supports_borrowed_output(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn buffered_slice(&self) -> &[u8] {
+        &self.core.out_buf[self.core.out_pos..self.core.out_len]
+    }
+
+    #[inline]
+    fn buffered_offset(&self) -> usize {
+        self.core.out_pos
+    }
+
+    #[inline]
+    fn slice_at(&self, start: usize, len: usize) -> Option<&[u8]> {
+        self.core.out_buf.get(start..start.checked_add(len)?)
+    }
+
+    fn refill_buffered(&mut self) -> ArchiveResult<usize> {
+        self.core.refill_block()
+    }
+
+    #[inline]
+    fn consume_buffered(&mut self, n: usize) {
+        self.core.out_pos += n;
     }
 
     fn close(&mut self) -> ArchiveResult<()> {
-        self.decoder.get_mut().close()
+        self.core.source.close()
     }
 }
 
