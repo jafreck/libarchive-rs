@@ -281,8 +281,8 @@ pub trait ReadFilter: Send {
     /// Pull the next decompressed chunk into `dst`. Returns `Ok(0)` on EOF.
     fn read(&mut self, dst: &mut [u8]) -> ArchiveResult<usize>;
 
-    /// Optional preferred output chunk size for [`crate::filters::chain::FilterNode`]
-    /// when default filter limits are used (e.g., 128 KiB for Zstandard).
+    /// Optional preferred output chunk size for `FilterNode` when default
+    /// filter limits are used (e.g., 128 KiB for Zstandard).
     fn preferred_chunk_size(&self) -> Option<usize> {
         None
     }
@@ -336,8 +336,8 @@ pub trait ReadFilter: Send {
     }
 
     /// Returns `true` if this filter maintains an internal decoded block buffer
-    /// that [`crate::filters::chain::FilterNode`] can borrow directly without
-    /// copying through `FilterNode::buf` (mirroring libarchive's
+    /// that `FilterNode` can borrow directly without copying through
+    /// `FilterNode::buf` (mirroring libarchive's
     /// `ssize_t (*read)(filter, const void **p)`).
     fn supports_borrowed_output(&self) -> bool {
         false
