@@ -311,7 +311,13 @@ impl<'a> FilterNode<'a> {
     /// Number of lookahead bytes currently buffered in this node.
     #[inline]
     pub fn buffered_len(&self) -> usize {
-        self.tail - self.head
+        (self.tail - self.head) + self.filter.buffered_slice().len()
+    }
+
+    /// Maximum lookahead bytes permitted for a single `peek()` call on this node.
+    #[inline]
+    pub const fn max_peek_bytes(&self) -> usize {
+        self.max_peek_bytes
     }
 
     /// Total bytes produced by the underlying [`ReadFilter`] so far.
@@ -412,6 +418,32 @@ impl<'a> FilterNode<'a> {
         }
 
         let dst_end = (self.tail + pull_size).min(self.buf.len());
+        if self.filter.supports_borrowed_output() {
+            if self.filter.buffered_slice().is_empty() {
+                match self.filter.refill_buffered() {
+                    Ok(0) => {
+                        self.eof = true;
+                        return Ok(0);
+                    }
+                    Ok(n) => {
+                        self.record_produced(n)?;
+                    }
+                    Err(err) => {
+                        if err.is_fatal() {
+                            self.fatal = true;
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            let avail_slice = self.filter.buffered_slice();
+            let take = avail_slice.len().min(dst_end - self.tail);
+            self.buf[self.tail..self.tail + take].copy_from_slice(&avail_slice[..take]);
+            self.filter.consume_buffered(take);
+            self.tail += take;
+            return Ok(take);
+        }
+
         match self.filter.read(&mut self.buf[self.tail..dst_end]) {
             Ok(0) => {
                 self.eof = true;
@@ -459,8 +491,27 @@ impl<'a> FilterNode<'a> {
             self.set_position(new_pos);
             self.maybe_reset_or_shrink_buffer();
         }
-        if request == 0 || self.eof {
+        if request == 0 || (self.eof && self.filter.buffered_slice().is_empty()) {
             return Ok(total_skipped);
+        }
+
+        // 1b. Drain borrowed filter-owned buffer directly without copying.
+        if self.filter.supports_borrowed_output() {
+            let filter_avail = self.filter.buffered_slice().len() as u64;
+            if filter_avail > 0 {
+                let take = filter_avail.min(request);
+                self.filter.consume_buffered(take as usize);
+                request -= take;
+                total_skipped += take;
+                let new_pos = self.position.checked_add(take).ok_or_else(|| {
+                    self.fatal = true;
+                    ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
+                })?;
+                self.set_position(new_pos);
+            }
+            if request == 0 || self.eof {
+                return Ok(total_skipped);
+            }
         }
 
         // 2. Use optimized filter skip if supported.
@@ -528,6 +579,38 @@ impl<'a> FilterNode<'a> {
         }
 
         // 4. Fall back to reading and discarding chunks.
+        if self.filter.supports_borrowed_output() && self.head == self.tail {
+            while request > 0 && !self.eof {
+                if self.filter.buffered_slice().is_empty() {
+                    let n = match self.filter.refill_buffered() {
+                        Ok(n) => n,
+                        Err(err) => {
+                            if err.is_fatal() {
+                                self.fatal = true;
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if n == 0 {
+                        self.eof = true;
+                        break;
+                    }
+                    self.record_produced(n)?;
+                }
+                let avail_now = self.filter.buffered_slice().len() as u64;
+                let take = avail_now.min(request);
+                self.filter.consume_buffered(take as usize);
+                request -= take;
+                total_skipped += take;
+                let new_pos = self.position.checked_add(take).ok_or_else(|| {
+                    self.fatal = true;
+                    ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
+                })?;
+                self.set_position(new_pos);
+            }
+            return Ok(total_skipped);
+        }
+
         while request > 0 && !self.eof {
             let n = self.fill_once(1)?;
             if n == 0 {
@@ -596,6 +679,41 @@ impl<'a> FilterNode<'a> {
                 };
                 return Ok(skipped);
             }
+        }
+
+        // Zero-copy fast path for filters exposing their own decoded block buffer.
+        if self.head == self.tail && self.filter.supports_borrowed_output() {
+            self.maybe_reset_or_shrink_buffer();
+            if self.filter.buffered_slice().is_empty() {
+                if self.eof {
+                    return Ok(0);
+                }
+                let n = match self.filter.refill_buffered() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if err.is_fatal() {
+                            self.fatal = true;
+                        }
+                        return Err(err);
+                    }
+                };
+                if n == 0 {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                self.record_produced(n)?;
+            }
+            let avail = self.filter.buffered_slice().len();
+            let take = avail.min(max_len);
+            let start = self.filter.buffered_offset();
+            self.filter.consume_buffered(take);
+            let new_pos = self.position.checked_add(take as u64).ok_or_else(|| {
+                self.fatal = true;
+                ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
+            })?;
+            self.set_position(new_pos);
+            self.last_slice = LastSlice::Source { start, len: take };
+            return Ok(take);
         }
 
         // Buffered zero-extra-copy path (works for streaming & compressed layers).
@@ -678,6 +796,42 @@ impl ReadStream for FilterNode<'_> {
         }
 
         let target = if min == 0 { 1 } else { min };
+        if self.head == self.tail && self.filter.supports_borrowed_output() {
+            if self.filter.buffered_slice().is_empty() && !self.eof {
+                let n = match self.filter.refill_buffered() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if err.is_fatal() {
+                            self.fatal = true;
+                        }
+                        return Err(err);
+                    }
+                };
+                if n == 0 {
+                    self.eof = true;
+                } else {
+                    self.record_produced(n)?;
+                }
+            }
+            let filter_avail = self.filter.buffered_slice().len();
+            if filter_avail >= target || self.eof {
+                return Ok(self.filter.buffered_slice());
+            }
+            // Peek spans a block boundary: copy the tail of the current block
+            // into `self.buf` and fall through to pull the next block.
+            if filter_avail > 0 {
+                self.maybe_reset_or_shrink_buffer();
+                let needed_len = filter_avail.max(target).min(self.max_peek_bytes);
+                if self.buf.len() < needed_len {
+                    self.buf.resize(needed_len, 0);
+                }
+                self.buf[..filter_avail].copy_from_slice(self.filter.buffered_slice());
+                self.filter.consume_buffered(filter_avail);
+                self.head = 0;
+                self.tail = filter_avail;
+            }
+        }
+
         while (self.tail - self.head) < target && !self.eof {
             let n = self.fill_once(target)?;
             if n == 0 {
@@ -729,6 +883,38 @@ impl ReadStream for FilterNode<'_> {
             })?;
             self.set_position(new_pos);
             self.maybe_reset_or_shrink_buffer();
+            return Ok(n);
+        }
+
+        if self.filter.supports_borrowed_output() {
+            if self.filter.buffered_slice().is_empty() {
+                if self.eof {
+                    return Ok(0);
+                }
+                let n = match self.filter.refill_buffered() {
+                    Ok(n) => n,
+                    Err(err) => {
+                        if err.is_fatal() {
+                            self.fatal = true;
+                        }
+                        return Err(err);
+                    }
+                };
+                if n == 0 {
+                    self.eof = true;
+                    return Ok(0);
+                }
+                self.record_produced(n)?;
+            }
+            let avail_slice = self.filter.buffered_slice();
+            let n = avail_slice.len().min(dst.len());
+            dst[..n].copy_from_slice(&avail_slice[..n]);
+            self.filter.consume_buffered(n);
+            let new_pos = self.position.checked_add(n as u64).ok_or_else(|| {
+                self.fatal = true;
+                ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "Stream position overflow")
+            })?;
+            self.set_position(new_pos);
             return Ok(n);
         }
 
@@ -856,7 +1042,7 @@ impl ReadStream for FilterNode<'_> {
 
     #[inline]
     fn is_eof(&self) -> bool {
-        self.eof && self.head == self.tail
+        self.eof && self.head == self.tail && self.filter.buffered_slice().is_empty()
     }
 }
 
