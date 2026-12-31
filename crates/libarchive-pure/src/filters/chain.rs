@@ -1278,13 +1278,13 @@ impl FilterChainBuilder {
     }
 
     /// Convenience helper to open any [`std::io::Read`] as a non-seekable [`FilterChain`].
-    pub fn open_reader<'a, R: Read + 'a>(self, reader: R) -> ArchiveResult<FilterChain<'a>> {
+    pub fn open_reader<'a, R: Read + Send + 'a>(self, reader: R) -> ArchiveResult<FilterChain<'a>> {
         self.open(Box::new(IoReadSource::new(reader)))
     }
 
     /// Convenience helper to open any [`std::io::Read`] + [`std::io::Seek`] as a
     /// seekable [`FilterChain`].
-    pub fn open_seekable<'a, R: Read + Seek + 'a>(
+    pub fn open_seekable<'a, R: Read + Seek + Send + 'a>(
         self,
         reader: R,
     ) -> ArchiveResult<FilterChain<'a>> {
@@ -1570,7 +1570,7 @@ impl<'a> WriteFilterChain<'a> {
     }
 
     /// Create a write filter chain targeting any [`std::io::Write`].
-    pub fn from_writer<W: Write + 'a>(writer: W) -> Self {
+    pub fn from_writer<W: Write + Send + 'a>(writer: W) -> Self {
         Self::new(Box::new(IoWriteSink::new(writer)))
     }
 

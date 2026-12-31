@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use rustix::io::Errno;
 
@@ -55,6 +56,7 @@ pub const ARCHIVE_ERRNO_FILE_FORMAT: i32 = Errno::ILSEQ.raw_os_error();
 /// `ARCHIVE_RETRY`, `ARCHIVE_WARN`, `ARCHIVE_FAILED`, `ARCHIVE_FATAL`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(i32)]
+#[non_exhaustive]
 pub enum ArchiveStatus {
     /// No more operations are possible (`ARCHIVE_FATAL = -30`).
     Fatal = ARCHIVE_FATAL,
@@ -189,21 +191,92 @@ pub const fn err_combine_code(a: i32, b: i32) -> i32 {
     }
 }
 
-/// Structured error returned by all fallible `libarchive-rs` operations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// High-level error classification for matching on [`ArchiveError`] without
+/// inspecting raw POSIX `errno` values or error strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ErrorKind {
+    /// Underlying operating system or I/O error.
+    Io,
+    /// Malformed, corrupt, truncated, or unrecognized archive format or filter stream.
+    InvalidFormat,
+    /// An encrypted archive or entry requires a passphrase, or the supplied passphrase failed.
+    PassphraseRequired,
+    /// Requested format, filter, compression method, or feature is unsupported.
+    Unsupported,
+    /// Invalid arguments or invalid API state transition.
+    InvalidInput,
+    /// Permission denied by the operating system or security policy.
+    PermissionDenied,
+    /// Referenced file or path does not exist.
+    NotFound,
+    /// Target file or directory already exists.
+    AlreadyExists,
+    /// Unclassified archive error.
+    Other,
+}
+
+fn classify_error_kind(errno: i32, message: &str) -> ErrorKind {
+    if errno == ARCHIVE_ERRNO_FILE_FORMAT {
+        return ErrorKind::InvalidFormat;
+    }
+    if errno == Errno::NOENT.raw_os_error() {
+        return ErrorKind::NotFound;
+    }
+    if errno == Errno::ACCESS.raw_os_error() || errno == Errno::PERM.raw_os_error() {
+        return ErrorKind::PermissionDenied;
+    }
+    if errno == Errno::EXIST.raw_os_error() {
+        return ErrorKind::AlreadyExists;
+    }
+    if errno == ARCHIVE_ERRNO_PROGRAMMER {
+        return ErrorKind::InvalidInput;
+    }
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("passphrase") || lower.contains("password") {
+        return ErrorKind::PassphraseRequired;
+    }
+    if lower.contains("unsupported") {
+        return ErrorKind::Unsupported;
+    }
+    if errno > 0 {
+        return ErrorKind::Io;
+    }
+    ErrorKind::Other
+}
+
+/// Structured error returned by all fallible `libarchive-pure` operations.
+#[derive(Debug, Clone)]
 pub struct ArchiveError {
     status: ArchiveStatus,
     errno: i32,
+    kind: ErrorKind,
     message: String,
+    source: Option<Arc<io::Error>>,
 }
+
+impl PartialEq for ArchiveError {
+    fn eq(&self, other: &Self) -> bool {
+        self.status == other.status
+            && self.errno == other.errno
+            && self.kind == other.kind
+            && self.message == other.message
+    }
+}
+
+impl Eq for ArchiveError {}
 
 impl ArchiveError {
     /// Create a new [`ArchiveError`] with explicit status, errno, and message.
     pub fn new(status: ArchiveStatus, errno: i32, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let kind = classify_error_kind(errno, &message);
         Self {
             status,
             errno,
-            message: message.into(),
+            kind,
+            message,
+            source: None,
         }
     }
 
@@ -230,21 +303,25 @@ impl ArchiveError {
     /// Create a fatal file-format error (`ARCHIVE_FATAL`, `ARCHIVE_ERRNO_FILE_FORMAT`).
     pub fn file_format(message: impl Into<String>) -> Self {
         Self::new(ArchiveStatus::Fatal, ARCHIVE_ERRNO_FILE_FORMAT, message)
+            .with_kind(ErrorKind::InvalidFormat)
     }
 
     /// Create a warning file-format error (`ARCHIVE_WARN`, `ARCHIVE_ERRNO_FILE_FORMAT`).
     pub fn file_format_warn(message: impl Into<String>) -> Self {
         Self::new(ArchiveStatus::Warn, ARCHIVE_ERRNO_FILE_FORMAT, message)
+            .with_kind(ErrorKind::InvalidFormat)
     }
 
     /// Create a failed file-format error (`ARCHIVE_FAILED`, `ARCHIVE_ERRNO_FILE_FORMAT`).
     pub fn file_format_failed(message: impl Into<String>) -> Self {
         Self::new(ArchiveStatus::Failed, ARCHIVE_ERRNO_FILE_FORMAT, message)
+            .with_kind(ErrorKind::InvalidFormat)
     }
 
     /// Create a programmer-error diagnostic (`ARCHIVE_FATAL`, `ARCHIVE_ERRNO_PROGRAMMER`).
     pub fn programmer(message: impl Into<String>) -> Self {
         Self::new(ArchiveStatus::Fatal, ARCHIVE_ERRNO_PROGRAMMER, message)
+            .with_kind(ErrorKind::InvalidInput)
     }
 
     /// Create an unclassified error (`ARCHIVE_ERRNO_MISC`).
@@ -255,12 +332,33 @@ impl ArchiveError {
     /// Create a structured unsupported-feature error (`ARCHIVE_FAILED`, `ARCHIVE_ERRNO_MISC`).
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(ArchiveStatus::Failed, ARCHIVE_ERRNO_MISC, message)
+            .with_kind(ErrorKind::Unsupported)
+    }
+
+    /// Create a passphrase-required error (`ARCHIVE_FAILED`, `ARCHIVE_ERRNO_MISC`).
+    pub fn passphrase_required(message: impl Into<String>) -> Self {
+        Self::new(ArchiveStatus::Failed, ARCHIVE_ERRNO_MISC, message)
+            .with_kind(ErrorKind::PassphraseRequired)
     }
 
     /// Create an error from a [`std::io::Error`] with a chosen severity status.
     pub fn from_io(status: ArchiveStatus, err: &io::Error) -> Self {
         let errno = err.raw_os_error().unwrap_or(ARCHIVE_ERRNO_MISC);
-        Self::new(status, errno, err.to_string())
+        let kind = match err.kind() {
+            io::ErrorKind::NotFound => ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied => ErrorKind::PermissionDenied,
+            io::ErrorKind::AlreadyExists => ErrorKind::AlreadyExists,
+            io::ErrorKind::InvalidInput => ErrorKind::InvalidInput,
+            io::ErrorKind::InvalidData => ErrorKind::InvalidFormat,
+            _ => ErrorKind::Io,
+        };
+        Self {
+            status,
+            errno,
+            kind,
+            message: err.to_string(),
+            source: None,
+        }
     }
 
     /// Create an error from a [`std::io::Error`] with contextual prefix.
@@ -269,8 +367,15 @@ impl ArchiveError {
         context: impl fmt::Display,
         err: &io::Error,
     ) -> Self {
-        let errno = err.raw_os_error().unwrap_or(ARCHIVE_ERRNO_MISC);
-        Self::new(status, errno, format!("{context}: {err}"))
+        let mut out = Self::from_io(status, err);
+        out.message = format!("{context}: {err}");
+        out
+    }
+
+    /// Return the high-level [`ErrorKind`] of this error.
+    #[inline]
+    pub const fn kind(&self) -> ErrorKind {
+        self.kind
     }
 
     /// Return the severity status of this error.
@@ -309,6 +414,13 @@ impl ArchiveError {
         self.status = status;
         self
     }
+
+    /// Return a copy of this error with an explicit [`ErrorKind`].
+    #[inline]
+    pub fn with_kind(mut self, kind: ErrorKind) -> Self {
+        self.kind = kind;
+        self
+    }
 }
 
 impl fmt::Display for ArchiveError {
@@ -321,11 +433,19 @@ impl fmt::Display for ArchiveError {
     }
 }
 
-impl std::error::Error for ArchiveError {}
+impl std::error::Error for ArchiveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|e| e as &(dyn std::error::Error + 'static))
+    }
+}
 
 impl From<io::Error> for ArchiveError {
     fn from(err: io::Error) -> Self {
-        Self::from_io(ArchiveStatus::Fatal, &err)
+        let mut out = Self::from_io(ArchiveStatus::Fatal, &err);
+        out.source = Some(Arc::new(err));
+        out
     }
 }
 

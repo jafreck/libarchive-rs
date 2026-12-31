@@ -89,6 +89,7 @@ mod linux_fs_magic {
 /// Symbolic link traversal mode corresponding to the BSD `-P`, `-L`, and `-H`
 /// conventions (`archive_read_disk_set_symlink_*`).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum SymlinkMode {
     /// Physical mode (`-P`): never follow symbolic links (default).
     #[default]

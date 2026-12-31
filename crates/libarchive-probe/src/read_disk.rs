@@ -107,6 +107,9 @@ pub fn run_read_disk(args: &ReadDiskArgs) -> Result<String, ProbeError> {
         SymlinkMode::Hybrid => disk
             .set_symlink_hybrid()
             .map_err(|e| ProbeError::Archive(e.to_string()))?,
+        _ => disk
+            .set_symlink_physical()
+            .map_err(|e| ProbeError::Archive(e.to_string()))?,
     }
     disk.set_standard_lookup()
         .map_err(|e| ProbeError::Archive(e.to_string()))?;
@@ -128,7 +131,7 @@ pub fn run_read_disk(args: &ReadDiskArgs) -> Result<String, ProbeError> {
                         .map_err(|e| ProbeError::Archive(e.to_string()))?;
                 }
             }
-            Ok(ArchiveStatus::Failed | ArchiveStatus::Fatal) => {
+            Ok(_) => {
                 let msg = disk
                     .error_string()
                     .unwrap_or("Failed reading directory entry")

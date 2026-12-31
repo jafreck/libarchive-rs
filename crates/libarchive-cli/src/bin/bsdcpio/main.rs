@@ -118,7 +118,7 @@ struct RunHooks<'a> {
     stdout: &'a mut dyn Write,
     stderr: &'a mut dyn Write,
     rename_entry: &'a mut dyn FnMut(&mut ArchiveEntry),
-    passphrase_prompt: Option<&'a mut dyn FnMut() -> Option<String>>,
+    passphrase_prompt: Option<&'a mut (dyn FnMut() -> Option<String> + Send)>,
     extract_root: Option<&'a Path>,
 }
 

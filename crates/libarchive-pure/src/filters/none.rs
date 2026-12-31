@@ -177,7 +177,7 @@ impl<R: Read> IoReadSource<R> {
     }
 }
 
-impl<R: Read> ReadSource for IoReadSource<R> {
+impl<R: Read + Send> ReadSource for IoReadSource<R> {
     fn read(&mut self, buf: &mut [u8]) -> ArchiveResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -231,7 +231,7 @@ impl<R: Read + Seek> SeekableReadSource<R> {
     }
 }
 
-impl<R: Read + Seek> ReadSource for SeekableReadSource<R> {
+impl<R: Read + Seek + Send> ReadSource for SeekableReadSource<R> {
     fn read(&mut self, buf: &mut [u8]) -> ArchiveResult<usize> {
         if buf.is_empty() {
             return Ok(0);
@@ -411,7 +411,7 @@ impl<W: Write> IoWriteSink<W> {
     }
 }
 
-impl<W: Write> WriteSink for IoWriteSink<W> {
+impl<W: Write + Send> WriteSink for IoWriteSink<W> {
     fn write_all(&mut self, mut data: &[u8]) -> ArchiveResult<()> {
         while !data.is_empty() {
             match self.inner.write(data) {

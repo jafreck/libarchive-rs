@@ -44,7 +44,7 @@ pub use crate::filters::traits::{
 ///
 /// Implemented for [`WriteFilterChain`] so [`WriteContext`] requires only a
 /// single lifetime parameter.
-pub trait WritePipeline {
+pub trait WritePipeline: Send {
     /// Write `data` into the first filter stage (`__archive_write_output`).
     fn write_output(&mut self, data: &[u8]) -> ArchiveResult<()>;
 
@@ -182,11 +182,11 @@ impl fmt::Debug for SecretWritePassphrase {
 }
 
 /// Passphrase callback type matching `archive_passphrase_callback` for writers.
-pub type WritePassphraseCallback<'a> = Box<dyn FnMut() -> Option<String> + 'a>;
+pub type WritePassphraseCallback<'a> = Box<dyn FnMut() -> Option<String> + Send + 'a>;
 
 /// Single-lifetime trait allowing [`WriteContext`] to query the writer's
 /// passphrase or one-shot passphrase callback (`__archive_write_get_passphrase`).
-pub trait WritePassphraseProvider {
+pub trait WritePassphraseProvider: Send {
     /// Return the configured passphrase, lazily invoking the registered
     /// callback at most once.
     ///
@@ -237,7 +237,7 @@ impl<'a> WritePassphraseStore<'a> {
     /// encryption passphrase.
     pub fn set_callback<F>(&mut self, callback: F)
     where
-        F: FnMut() -> Option<String> + 'a,
+        F: FnMut() -> Option<String> + Send + 'a,
     {
         self.callback = Some(Box::new(callback));
     }
@@ -554,7 +554,7 @@ impl Write for WriteContext<'_> {
 /// format crates (`tar`/`pax`/`paxr`/`ustar`/`gnutar`/`v7tar`,
 /// `cpio`/`odc`/`newc`/`bin`/`pwb`, `ar`/`arbsd`/`argnu`, `zip`, `7zip`,
 /// `iso9660`, `mtree`, `xar`, `shar`/`shardump`, `warc`, `raw`).
-pub trait WriteFormat {
+pub trait WriteFormat: Send {
     /// Canonical format module name used for option dispatch (e.g., `"pax"`,
     /// `"ustar"`, `"gnutar"`, `"zip"`, `"7zip"`, `"iso9660"`, `"cpio"`,
     /// `"mtree"`, `"xar"`, `"ar"`, `"shar"`, `"warc"`, `"raw"`).
@@ -1212,7 +1212,7 @@ impl<'a> ArchiveWriter<'a> {
     /// passphrase (`archive_write_set_passphrase_callback`).
     pub fn set_passphrase_callback<F>(&mut self, callback: F) -> ArchiveResult<ArchiveStatus>
     where
-        F: FnMut() -> Option<String> + 'a,
+        F: FnMut() -> Option<String> + Send + 'a,
     {
         self.base.check_magic(
             ArchiveMagic::Write,
@@ -1970,14 +1970,14 @@ mod tests {
         custom_val: Option<String>,
         override_last_block: Option<i32>,
         remaining: usize,
-        seen_passphrase: Rc<Cell<bool>>,
-        last_passphrase: Rc<std::cell::RefCell<Option<String>>>,
-        cleaned_up: Rc<Cell<bool>>,
+        seen_passphrase: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        last_passphrase: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+        cleaned_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
         warn_on_header: bool,
         fail_on_header: bool,
         fail_on_init: bool,
         warn_on_close: bool,
-        entries_finished: Rc<Cell<usize>>,
+        entries_finished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     impl MockWriteFormat {
@@ -1992,14 +1992,14 @@ mod tests {
                 custom_val: None,
                 override_last_block: None,
                 remaining: 0,
-                seen_passphrase: Rc::new(Cell::new(false)),
-                last_passphrase: Rc::new(std::cell::RefCell::new(None)),
-                cleaned_up: Rc::new(Cell::new(false)),
+                seen_passphrase: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                last_passphrase: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                cleaned_up: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 warn_on_header: false,
                 fail_on_header: false,
                 fail_on_init: false,
                 warn_on_close: false,
-                entries_finished: Rc::new(Cell::new(0)),
+                entries_finished: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             }
         }
     }
@@ -2070,8 +2070,9 @@ mod tests {
                 return Err(ctx.entry_filetype_unsupported(entry, self.name));
             }
             if let Some(p) = ctx.passphrase() {
-                self.seen_passphrase.set(true);
-                *self.last_passphrase.borrow_mut() = Some(p.to_owned());
+                self.seen_passphrase
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                *self.last_passphrase.lock().unwrap() = Some(p.to_owned());
             }
             let name = entry.pathname_bytes().unwrap_or(b"");
             let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
@@ -2102,7 +2103,8 @@ mod tests {
                 ctx.write_nulls(self.remaining as u64)?;
                 self.remaining = 0;
             }
-            self.entries_finished.set(self.entries_finished.get() + 1);
+            self.entries_finished
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(ArchiveStatus::Ok)
         }
 
@@ -2117,7 +2119,8 @@ mod tests {
         }
 
         fn cleanup(&mut self) -> ArchiveResult<()> {
-            self.cleaned_up.set(true);
+            self.cleaned_up
+                .store(true, std::sync::atomic::Ordering::Relaxed);
             Ok(())
         }
     }
@@ -2125,12 +2128,12 @@ mod tests {
     #[test]
     fn writer_full_lifecycle_auto_finish_and_drop() {
         let mut out = Vec::new();
-        let finished = Rc::new(Cell::new(0));
-        let cleaned = Rc::new(Cell::new(false));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cleaned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let mut fmt = MockWriteFormat::new("mock");
-            fmt.entries_finished = Rc::clone(&finished);
-            fmt.cleaned_up = Rc::clone(&cleaned);
+            fmt.entries_finished = std::sync::Arc::clone(&finished);
+            fmt.cleaned_up = std::sync::Arc::clone(&cleaned);
 
             let mut w = ArchiveWriter::new();
             assert_eq!(w.state(), ArchiveState::NEW);
@@ -2159,17 +2162,17 @@ mod tests {
             e2.set_pathname("b");
             e2.set_size(4);
             w.write_header(&e2).unwrap();
-            assert_eq!(finished.get(), 1);
+            assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 1);
             assert_eq!(w.file_count(), 2);
             w.write_all(b"1234").unwrap();
 
             w.close().unwrap();
             assert_eq!(w.state(), ArchiveState::CLOSED);
-            assert_eq!(finished.get(), 2);
+            assert_eq!(finished.load(std::sync::atomic::Ordering::Relaxed), 2);
             // Second close is idempotent.
             w.close().unwrap();
         }
-        assert!(cleaned.get());
+        assert!(cleaned.load(std::sync::atomic::Ordering::Relaxed));
 
         // Expected stream: "WMCK" + [0,5,"a.txt",0,0,0,6,"hi\0\0\0\0"] + [0,1,"b",0,0,0,4,"1234"] + "END!"
         let mut expected = Vec::new();
@@ -2410,9 +2413,9 @@ mod tests {
         assert_eq!(w.error_string(), Some("Empty passphrase is unacceptable"));
 
         w.set_passphrase("s3cr3t").unwrap();
-        let last_pass = Rc::new(std::cell::RefCell::new(None));
+        let last_pass = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut fmt = MockWriteFormat::new("mock");
-        fmt.last_passphrase = Rc::clone(&last_pass);
+        fmt.last_passphrase = std::sync::Arc::clone(&last_pass);
         w.set_format(Box::new(fmt)).unwrap();
         w.open_sink(Box::new(IoWriteSink::new(&mut out))).unwrap();
 
@@ -2420,23 +2423,23 @@ mod tests {
         e.set_pathname("secret.bin");
         e.set_size(0);
         w.write_header(&e).unwrap();
-        assert_eq!(last_pass.borrow().as_deref(), Some("s3cr3t"));
+        assert_eq!(last_pass.lock().unwrap().as_deref(), Some("s3cr3t"));
         w.close().unwrap();
 
         // Lazy callback invoked at most once
-        let calls = Rc::new(Cell::new(0usize));
-        let calls_cb = Rc::clone(&calls);
-        let last_pass2 = Rc::new(std::cell::RefCell::new(None));
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_cb = std::sync::Arc::clone(&calls);
+        let last_pass2 = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut out2 = Vec::new();
         {
             let mut w2 = ArchiveWriter::new();
             w2.set_passphrase_callback(move || {
-                calls_cb.set(calls_cb.get() + 1);
+                calls_cb.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Some("from-cb".to_owned())
             })
             .unwrap();
             let mut fmt2 = MockWriteFormat::new("mock");
-            fmt2.last_passphrase = Rc::clone(&last_pass2);
+            fmt2.last_passphrase = std::sync::Arc::clone(&last_pass2);
             w2.set_format(Box::new(fmt2)).unwrap();
             w2.open_sink(Box::new(IoWriteSink::new(&mut out2))).unwrap();
 
@@ -2448,23 +2451,23 @@ mod tests {
             w2.write_header(&e2).unwrap();
             w2.close().unwrap();
         }
-        assert_eq!(calls.get(), 1);
-        assert_eq!(last_pass2.borrow().as_deref(), Some("from-cb"));
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(last_pass2.lock().unwrap().as_deref(), Some("from-cb"));
 
         // Callback returning empty passphrase sets error and yields None
         let mut out3 = Vec::new();
-        let seen = Rc::new(Cell::new(false));
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let mut w3 = ArchiveWriter::new();
             w3.set_passphrase_callback(|| Some(String::new())).unwrap();
             let mut fmt3 = MockWriteFormat::new("mock");
-            fmt3.seen_passphrase = Rc::clone(&seen);
+            fmt3.seen_passphrase = std::sync::Arc::clone(&seen);
             w3.set_format(Box::new(fmt3)).unwrap();
             w3.open_sink(Box::new(IoWriteSink::new(&mut out3))).unwrap();
             let mut e = ArchiveEntry::new();
             e.set_pathname("x");
             w3.write_header(&e).unwrap();
-            assert!(!seen.get());
+            assert!(!seen.load(std::sync::atomic::Ordering::Relaxed));
             assert_eq!(w3.error_string(), Some("Empty passphrase is unacceptable"));
             w3.close().unwrap();
         }
@@ -2555,15 +2558,15 @@ mod tests {
         assert_eq!(w_bad.state(), ArchiveState::FATAL);
 
         // Replacing format cleans up previous format.
-        let cleaned1 = Rc::new(Cell::new(false));
+        let cleaned1 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut fmt1 = MockWriteFormat::new("one");
-        fmt1.cleaned_up = Rc::clone(&cleaned1);
+        fmt1.cleaned_up = std::sync::Arc::clone(&cleaned1);
         let mut w_rep = ArchiveWriter::new();
         w_rep.set_format(Box::new(fmt1)).unwrap();
         w_rep
             .set_format(Box::new(MockWriteFormat::new("two")))
             .unwrap();
-        assert!(cleaned1.get());
+        assert!(cleaned1.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[test]
@@ -2612,9 +2615,12 @@ mod tests {
 
     #[test]
     fn finish_entry_status_handling_in_direct_and_write_header_calls() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
         struct FinishStatusFormat {
             finish_status: ArchiveStatus,
-            headers_written: Rc<Cell<usize>>,
+            headers_written: Arc<AtomicUsize>,
         }
 
         impl WriteFormat for FinishStatusFormat {
@@ -2631,7 +2637,7 @@ mod tests {
                 _ctx: &mut WriteContext<'_>,
                 _entry: &ArchiveEntry,
             ) -> ArchiveResult<ArchiveStatus> {
-                self.headers_written.set(self.headers_written.get() + 1);
+                self.headers_written.fetch_add(1, Ordering::Relaxed);
                 Ok(ArchiveStatus::Ok)
             }
 
@@ -2658,16 +2664,16 @@ mod tests {
 
         // 1. Direct finish_entry returning Ok(Failed) converts to Err(Failed) in HEADER state.
         let mut out1 = Vec::new();
-        let headers1 = Rc::new(Cell::new(0));
+        let headers1 = Arc::new(AtomicUsize::new(0));
         let mut w1 = ArchiveWriter::new();
         w1.set_format(Box::new(FinishStatusFormat {
             finish_status: ArchiveStatus::Failed,
-            headers_written: Rc::clone(&headers1),
+            headers_written: Arc::clone(&headers1),
         }))
         .unwrap();
         w1.open_sink(Box::new(IoWriteSink::new(&mut out1))).unwrap();
         w1.write_header(&e1).unwrap();
-        assert_eq!(headers1.get(), 1);
+        assert_eq!(headers1.load(Ordering::Relaxed), 1);
         let err = w1.finish_entry().unwrap_err();
         assert_eq!(err.status(), ArchiveStatus::Failed);
         assert_eq!(err.message(), "finish failed");
@@ -2675,52 +2681,52 @@ mod tests {
 
         // 2. write_header aborts early when finishing previous entry returns Ok(Failed).
         let mut out2 = Vec::new();
-        let headers2 = Rc::new(Cell::new(0));
+        let headers2 = Arc::new(AtomicUsize::new(0));
         let mut w2 = ArchiveWriter::new();
         w2.set_format(Box::new(FinishStatusFormat {
             finish_status: ArchiveStatus::Failed,
-            headers_written: Rc::clone(&headers2),
+            headers_written: Arc::clone(&headers2),
         }))
         .unwrap();
         w2.open_sink(Box::new(IoWriteSink::new(&mut out2))).unwrap();
         w2.write_header(&e1).unwrap();
-        assert_eq!(headers2.get(), 1);
+        assert_eq!(headers2.load(Ordering::Relaxed), 1);
         let err2 = w2.write_header(&e2).unwrap_err();
         assert_eq!(err2.status(), ArchiveStatus::Failed);
         assert_eq!(err2.message(), "finish failed");
-        assert_eq!(headers2.get(), 1);
+        assert_eq!(headers2.load(Ordering::Relaxed), 1);
         assert_eq!(w2.state(), ArchiveState::HEADER);
 
         // 3. write_header aborts early when finishing previous entry returns Ok(Retry).
         let mut out3 = Vec::new();
-        let headers3 = Rc::new(Cell::new(0));
+        let headers3 = Arc::new(AtomicUsize::new(0));
         let mut w3 = ArchiveWriter::new();
         w3.set_format(Box::new(FinishStatusFormat {
             finish_status: ArchiveStatus::Retry,
-            headers_written: Rc::clone(&headers3),
+            headers_written: Arc::clone(&headers3),
         }))
         .unwrap();
         w3.open_sink(Box::new(IoWriteSink::new(&mut out3))).unwrap();
         w3.write_header(&e1).unwrap();
-        assert_eq!(headers3.get(), 1);
+        assert_eq!(headers3.load(Ordering::Relaxed), 1);
         assert_eq!(w3.write_header(&e2).unwrap(), ArchiveStatus::Retry);
-        assert_eq!(headers3.get(), 1);
+        assert_eq!(headers3.load(Ordering::Relaxed), 1);
         assert_eq!(w3.state(), ArchiveState::HEADER);
 
         // 4. write_header proceeds and propagates Warn when finish_entry returns Ok(Warn).
         let mut out4 = Vec::new();
-        let headers4 = Rc::new(Cell::new(0));
+        let headers4 = Arc::new(AtomicUsize::new(0));
         let mut w4 = ArchiveWriter::new();
         w4.set_format(Box::new(FinishStatusFormat {
             finish_status: ArchiveStatus::Warn,
-            headers_written: Rc::clone(&headers4),
+            headers_written: Arc::clone(&headers4),
         }))
         .unwrap();
         w4.open_sink(Box::new(IoWriteSink::new(&mut out4))).unwrap();
         w4.write_header(&e1).unwrap();
-        assert_eq!(headers4.get(), 1);
+        assert_eq!(headers4.load(Ordering::Relaxed), 1);
         assert_eq!(w4.write_header(&e2).unwrap(), ArchiveStatus::Warn);
-        assert_eq!(headers4.get(), 2);
+        assert_eq!(headers4.load(Ordering::Relaxed), 2);
         assert_eq!(w4.state(), ArchiveState::DATA);
     }
 }

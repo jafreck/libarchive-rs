@@ -4,11 +4,10 @@
 //! Mirrors `tar/read.c` in 100% safe Rust (`#![forbid(unsafe_code)]`), routed
 //! through `libarchive` and `libarchive-fe`.
 
-use std::cell::RefCell;
 use std::env;
 use std::io::{self, Write};
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use libarchive_cli::fe::err::errno_message;
 use libarchive_cli::fe::{lafe_errc, lafe_getmode, lafe_readpassphrase, lafe_warnc_to};
@@ -347,14 +346,14 @@ fn read_archive_impl(
         return Err(ReadFatalError::message(msg));
     }
 
-    let progress_state = Rc::new(RefCell::new(ProgressSnapshot::default()));
+    let progress_state = Arc::new(Mutex::new(ProgressSnapshot::default()));
     if mode == ReadMode::Extract {
-        let state_ref = Rc::clone(&progress_state);
+        let state_ref = Arc::clone(&progress_state);
         reader.extract_set_progress_callback(move || {
             if !need_report() {
                 return;
             }
-            let snap = state_ref.borrow();
+            let snap = state_ref.lock().unwrap_or_else(|e| e.into_inner());
             let mut stderr = io::stderr().lock();
             let _ = write_progress_report(&snap, &mut stderr);
         });
@@ -388,7 +387,7 @@ fn read_archive_loop(
     mode: ReadMode,
     reader: &mut ArchiveReader<'_>,
     mut writer: Option<&mut ArchiveWriteDisk>,
-    progress_state: &Rc<RefCell<ProgressSnapshot>>,
+    progress_state: &Arc<Mutex<ProgressSnapshot>>,
     mut io_ctx: ReadIo<'_, '_, '_>,
 ) -> Result<(), ReadFatalError> {
     let mut entry = ArchiveEntry::new();
@@ -439,7 +438,7 @@ fn read_archive_loop(
                 bsdtar.return_value = 1;
                 continue;
             }
-            Ok(ArchiveStatus::Fatal) => {
+            Ok(_) => {
                 let msg = reader
                     .error_string()
                     .unwrap_or("Fatal error reading archive header")
@@ -459,7 +458,7 @@ fn read_archive_loop(
                     }
                     ArchiveStatus::Warn => {}
                     ArchiveStatus::Failed => continue,
-                    ArchiveStatus::Fatal | ArchiveStatus::Ok | ArchiveStatus::Eof => break,
+                    _ => break,
                 }
             }
         }
@@ -622,7 +621,7 @@ fn handle_list_entry(
             bsdtar.return_value = 1;
             false
         }
-        Ok(ArchiveStatus::Fatal) => {
+        Ok(_) => {
             emit_newline(io_ctx);
             let msg = reader
                 .error_string()
@@ -645,7 +644,7 @@ fn handle_list_entry(
                     bsdtar.return_value = 1;
                     false
                 }
-                ArchiveStatus::Fatal | ArchiveStatus::Ok | ArchiveStatus::Eof => {
+                _ => {
                     bsdtar.return_value = 1;
                     true
                 }
@@ -661,7 +660,7 @@ fn handle_extract_entry(
     reader: &mut ArchiveReader<'_>,
     entry: &mut ArchiveEntry,
     writer: Option<&mut ArchiveWriteDisk>,
-    progress_state: &Rc<RefCell<ProgressSnapshot>>,
+    progress_state: &Arc<Mutex<ProgressSnapshot>>,
     io_ctx: &mut ReadIo<'_, '_, '_>,
 ) -> bool {
     // Apply `-s`, `--strip-components`, and leading-slash stripping.
@@ -696,7 +695,7 @@ fn handle_extract_entry(
 
     // Update progress snapshot for the extract progress callback.
     {
-        let mut snap = progress_state.borrow_mut();
+        let mut snap = progress_state.lock().unwrap_or_else(|e| e.into_inner());
         snap.verbose = bsdtar.verbose;
         snap.compressed_bytes = u64::try_from(reader.filter_bytes(-1)).ok();
         snap.uncompressed_bytes = u64::try_from(reader.filter_bytes(0)).ok();
@@ -1548,7 +1547,7 @@ mod tests {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        let progress = Rc::new(RefCell::new(ProgressSnapshot::default()));
+        let progress = Arc::new(Mutex::new(ProgressSnapshot::default()));
         let io_ctx = ReadIo {
             stdout: &mut stdout,
             stderr: &mut stderr,

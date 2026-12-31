@@ -328,7 +328,7 @@ fn run_inspect(args: &InspectArgs) -> InspectOutput {
                     output.entries.push(inspected);
                 }
             }
-            Ok(ArchiveStatus::Retry | ArchiveStatus::Failed | ArchiveStatus::Fatal) => {
+            Ok(_) => {
                 snapshot_reader_meta(&reader, &mut output);
                 output.error = Some(
                     reader

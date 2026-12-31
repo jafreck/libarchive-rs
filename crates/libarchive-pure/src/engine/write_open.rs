@@ -422,10 +422,10 @@ impl WriteSink for FilenameWriteSink {
 // CallbackWriteSink (`archive_write_open` / `archive_write_open2`)
 // ---------------------------------------------------------------------------
 
-type OpenCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + 'a>;
-type WriteCb<'a> = Box<dyn FnMut(&[u8]) -> ArchiveResult<usize> + 'a>;
-type CloseCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + 'a>;
-type FreeCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + 'a>;
+type OpenCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + Send + 'a>;
+type WriteCb<'a> = Box<dyn FnMut(&[u8]) -> ArchiveResult<usize> + Send + 'a>;
+type CloseCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + Send + 'a>;
+type FreeCb<'a> = Box<dyn FnMut() -> ArchiveResult<()> + Send + 'a>;
 
 /// Closure-backed [`WriteSink`] matching `archive_write_open` and
 /// `archive_write_open2`.
@@ -446,7 +446,7 @@ impl<'a> CallbackWriteSink<'a> {
     /// Construct a callback sink with the required `writer` closure.
     pub fn new<W>(writer: W) -> Self
     where
-        W: FnMut(&[u8]) -> ArchiveResult<usize> + 'a,
+        W: FnMut(&[u8]) -> ArchiveResult<usize> + Send + 'a,
     {
         Self {
             opener: None,
@@ -461,7 +461,7 @@ impl<'a> CallbackWriteSink<'a> {
     /// Attach an optional open callback invoked before writing begins.
     pub fn with_open<F>(mut self, opener: F) -> Self
     where
-        F: FnMut() -> ArchiveResult<()> + 'a,
+        F: FnMut() -> ArchiveResult<()> + Send + 'a,
     {
         self.opener = Some(Box::new(opener));
         self
@@ -470,7 +470,7 @@ impl<'a> CallbackWriteSink<'a> {
     /// Attach an optional close callback invoked once when the stream closes.
     pub fn with_close<F>(mut self, closer: F) -> Self
     where
-        F: FnMut() -> ArchiveResult<()> + 'a,
+        F: FnMut() -> ArchiveResult<()> + Send + 'a,
     {
         self.closer = Some(Box::new(closer));
         self
@@ -480,7 +480,7 @@ impl<'a> CallbackWriteSink<'a> {
     /// (`archive_write_open2`).
     pub fn with_free<F>(mut self, freer: F) -> Self
     where
-        F: FnMut() -> ArchiveResult<()> + 'a,
+        F: FnMut() -> ArchiveResult<()> + Send + 'a,
     {
         self.freer = Some(Box::new(freer));
         self
@@ -590,7 +590,7 @@ impl<'a> ArchiveWriter<'a> {
     }
 
     /// Open the writer over any [`std::io::Write`] target.
-    pub fn open_writer<W: Write + 'a>(&mut self, writer: W) -> ArchiveResult<ArchiveStatus> {
+    pub fn open_writer<W: Write + Send + 'a>(&mut self, writer: W) -> ArchiveResult<ArchiveStatus> {
         self.open_sink(Box::new(IoWriteSink::new(writer)))
     }
 
@@ -1050,33 +1050,36 @@ mod tests {
 
     #[test]
     fn open_callbacks_blocking_partial_writes_overrun_and_lifecycle() {
-        let chunks: Rc<RefCell<Vec<Vec<u8>>>> = Rc::new(RefCell::new(Vec::new()));
-        let opened = Rc::new(Cell::new(false));
-        let closed = Rc::new(Cell::new(false));
-        let freed = Rc::new(Cell::new(false));
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let chunks: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+        let opened = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let freed = Arc::new(AtomicBool::new(false));
 
         {
-            let chunks_w = Rc::clone(&chunks);
-            let opened_cb = Rc::clone(&opened);
-            let closed_cb = Rc::clone(&closed);
-            let freed_cb = Rc::clone(&freed);
+            let chunks_w = Arc::clone(&chunks);
+            let opened_cb = Arc::clone(&opened);
+            let closed_cb = Arc::clone(&closed);
+            let freed_cb = Arc::clone(&freed);
 
             // Simulate partial writes (at most 5 bytes per callback call)
             let sink = CallbackWriteSink::new(move |buf: &[u8]| {
                 let n = buf.len().min(5);
-                chunks_w.borrow_mut().push(buf[..n].to_vec());
+                chunks_w.lock().unwrap().push(buf[..n].to_vec());
                 Ok(n)
             })
             .with_open(move || {
-                opened_cb.set(true);
+                opened_cb.store(true, Ordering::Relaxed);
                 Ok(())
             })
             .with_close(move || {
-                closed_cb.set(true);
+                closed_cb.store(true, Ordering::Relaxed);
                 Ok(())
             })
             .with_free(move || {
-                freed_cb.set(true);
+                freed_cb.store(true, Ordering::Relaxed);
                 Ok(())
             });
 
@@ -1085,36 +1088,36 @@ mod tests {
             w.set_bytes_in_last_block(0).unwrap();
             w.set_format(Box::new(LineFormat)).unwrap();
             w.open_callbacks(sink).unwrap();
-            assert!(opened.get());
+            assert!(opened.load(Ordering::Relaxed));
 
             let mut e = ArchiveEntry::new();
             e.set_pathname("ab");
             w.write_header(&e).unwrap();
             w.write_data(b"1234").unwrap();
             w.close().unwrap();
-            assert!(closed.get());
+            assert!(closed.load(Ordering::Relaxed));
         }
-        assert!(freed.get());
-        let flattened: Vec<u8> = chunks.borrow().iter().flatten().copied().collect();
+        assert!(freed.load(Ordering::Relaxed));
+        let flattened: Vec<u8> = chunks.lock().unwrap().iter().flatten().copied().collect();
         // "ab:1234\nEOF\n" = 12 bytes -> padded to 16 (2 blocks of 8)
         assert_eq!(flattened.len(), 16);
         assert_eq!(&flattened[..12], b"ab:1234\nEOF\n");
         assert!(flattened[12..].iter().all(|&b| b == 0));
 
         // Open callback failure triggers close cleanup and sets FATAL.
-        let closed_on_fail = Rc::new(Cell::new(false));
-        let closed_on_fail_cb = Rc::clone(&closed_on_fail);
+        let closed_on_fail = Arc::new(AtomicBool::new(false));
+        let closed_on_fail_cb = Arc::clone(&closed_on_fail);
         let failing_sink = CallbackWriteSink::new(|buf: &[u8]| Ok(buf.len()))
             .with_open(|| Err(ArchiveError::fatal(ARCHIVE_ERRNO_MISC, "open boom")))
             .with_close(move || {
-                closed_on_fail_cb.set(true);
+                closed_on_fail_cb.store(true, Ordering::Relaxed);
                 Ok(())
             });
         let mut w_fail = ArchiveWriter::new();
         let err = w_fail.open_callbacks(failing_sink).unwrap_err();
         assert!(err.is_fatal());
         assert_eq!(err.message(), "open boom");
-        assert!(closed_on_fail.get());
+        assert!(closed_on_fail.load(Ordering::Relaxed));
         assert_eq!(w_fail.state(), ArchiveState::FATAL);
 
         // Write overrun detection ("write overrun").

@@ -8,7 +8,6 @@
 //! ```
 //! # #[cfg(feature = "tar")]
 //! # fn main() -> libarchive_pure::ArchiveResult<()> {
-//! use std::io::Read;
 //! use libarchive_pure::{FilterCode, FormatCode, Reader, Writer};
 //!
 //! // Write an in-memory .tar.gz archive
@@ -18,7 +17,7 @@
 //!         .format(FormatCode::TAR_PAX_RESTRICTED)
 //!         .filter(FilterCode::Gzip)
 //!         .open_vec(&mut bytes)?;
-//!     writer.append_bytes("hello.txt", b"Hello from libarchive-rs!")?;
+//!     writer.append_bytes("hello.txt", b"Hello from libarchive-pure!")?;
 //!     writer.finish()?;
 //! }
 //!
@@ -26,9 +25,8 @@
 //! let mut reader = Reader::from_bytes(&bytes)?;
 //! while let Some(mut entry) = reader.next_entry()? {
 //!     assert_eq!(entry.pathname(), Some("hello.txt"));
-//!     let mut contents = String::new();
-//!     entry.read_to_string().map(|s| contents = s)?;
-//!     assert_eq!(contents, "Hello from libarchive-rs!");
+//!     let contents = entry.read_string()?;
+//!     assert_eq!(contents, "Hello from libarchive-pure!");
 //! }
 //! # Ok(())
 //! # }
@@ -40,7 +38,8 @@
 //!
 //! - **Idiomatic Rust API (crate root):** [`Reader`], [`ReaderBuilder`],
 //!   [`Entry`], [`Entries`], [`Writer`], [`WriterBuilder`], [`EntryWriter`],
-//!   [`ArchiveEntry`], and safe disk extraction via [`Reader::extract_all`].
+//!   [`ArchiveEntry`], [`ErrorKind`], and safe disk extraction via
+//!   [`Reader::extract_to`] / [`Reader::extract_all`].
 //! - **C-parity API ([`compat`]):** Full `libarchive 3.8.12` state-machine
 //!   interface (`ArchiveReader`, `ArchiveWriter`, `ARCHIVE_*` constants, custom
 //!   sources/sinks, and format factories).
@@ -61,7 +60,12 @@
 
 #![forbid(unsafe_code)]
 
-pub mod api;
+#[cfg(windows)]
+compile_error!(
+    "libarchive-pure only supports Unix platforms (Linux, macOS, and BSDs); Windows is not supported."
+);
+
+mod api;
 pub mod compat;
 
 #[allow(dead_code, unused_imports)]
@@ -99,7 +103,7 @@ pub use crate::api::{Entries, Entry, EntryWriter, Reader, ReaderBuilder, Writer,
 pub use crate::core::codes::{
     EncryptionStatus, ExtractFlags, FilterCode, FormatCode, MatchFlags, ReadDiskFlags,
 };
-pub use crate::core::error::{ArchiveError, ArchiveResult, ArchiveStatus};
+pub use crate::core::error::{ArchiveError, ArchiveResult, ArchiveStatus, ErrorKind};
 pub use crate::core::version::{
     archive_version_details, archive_version_number, archive_version_string,
 };

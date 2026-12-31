@@ -206,7 +206,7 @@ pub fn run_match(spec_bytes: &[u8], input: Option<&Path>) -> Result<String, Prob
                     .read_data_skip()
                     .map_err(|e| ProbeError::Archive(e.to_string()))?;
             }
-            Ok(ArchiveStatus::Retry | ArchiveStatus::Failed | ArchiveStatus::Fatal) => {
+            Ok(_) => {
                 let msg = reader
                     .error_string()
                     .unwrap_or("Failed to read archive header")

@@ -44,6 +44,7 @@ pub const ARCHIVE_COMPRESSION_B64: u32 = ARCHIVE_FILTER_B64;
 /// Stream filter identifier matching `ARCHIVE_FILTER_*` in `archive.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 #[repr(u32)]
+#[non_exhaustive]
 pub enum FilterCode {
     #[default]
     None = ARCHIVE_FILTER_NONE,
@@ -477,6 +478,7 @@ pub const ARCHIVE_READ_FORMAT_ENCRYPTION_DONT_KNOW: i32 = -1;
 /// Result of `archive_read_has_encrypted_entries()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(i32)]
+#[non_exhaustive]
 pub enum EncryptionStatus {
     /// Reader does not support encryption detection (`-2`).
     Unsupported = ARCHIVE_READ_FORMAT_ENCRYPTION_UNSUPPORTED,
