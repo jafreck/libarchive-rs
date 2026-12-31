@@ -17,7 +17,7 @@ use std::io::Write;
 use std::path::Path;
 
 use base64::Engine as _;
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     write_add_filter_by_name, write_set_format_by_name, ArchiveEntry, ArchiveWriter, AE_IFBLK,
     AE_IFCHR, AE_IFDIR, AE_IFIFO, AE_IFLNK, AE_IFMT, AE_IFREG, AE_IFSOCK,
     ARCHIVE_ENTRY_ACL_TYPE_ACCESS, ARCHIVE_ENTRY_ACL_TYPE_DEFAULT, ARCHIVE_ENTRY_ACL_TYPE_NFS4,

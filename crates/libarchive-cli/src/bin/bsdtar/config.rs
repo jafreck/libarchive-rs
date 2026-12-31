@@ -7,7 +7,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use libarchive_cli::fe::{ModeSpec, Zeroizing};
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     ArchiveMatch, ArchiveReadDisk, ExtractFlags, LinkResolver, LocalTimeZone, ReadDiskFlags,
     ARCHIVE_EXTRACT_SECURE_NODOTDOT, ARCHIVE_EXTRACT_SECURE_SYMLINKS, ARCHIVE_VERSION_ONLY_STRING,
 };

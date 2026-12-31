@@ -7,9 +7,9 @@
 //!
 //! ```
 //! # #[cfg(feature = "tar")]
-//! # fn main() -> libarchive_rs::ArchiveResult<()> {
+//! # fn main() -> libarchive_pure::ArchiveResult<()> {
 //! use std::io::Read;
-//! use libarchive_rs::{FilterCode, FormatCode, Reader, Writer};
+//! use libarchive_pure::{FilterCode, FormatCode, Reader, Writer};
 //!
 //! // Write an in-memory .tar.gz archive
 //! let mut bytes = Vec::new();

@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use libarchive_cli::fe::err::errno_message;
 use libarchive_cli::fe::{lafe_errc, lafe_getmode, lafe_readpassphrase, lafe_warnc_to};
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     support_filter_all, support_format_all, ArchiveEntry, ArchiveMatch, ArchiveMetadata,
     ArchiveReader, ArchiveStatus, ArchiveWriteDisk,
 };
@@ -820,7 +820,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use libarchive_cli::fe::lafe_setprogname;
-    use libarchive_rs::compat::{
+    use libarchive_pure::compat::{
         write_add_filter, write_set_format, ArchiveError, ArchiveResult, ArchiveWriter,
         ExtractFlags, FilterCode, FormatCode, LocalTimeZone, ReadContext, ReadDataStatus,
         ReadFormat, AE_IFDIR, AE_IFLNK, AE_IFREG, ARCHIVE_ERRNO_FILE_FORMAT,

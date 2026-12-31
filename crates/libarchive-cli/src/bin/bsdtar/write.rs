@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use libarchive_cli::fe::{
     lafe_errc, lafe_getmode, lafe_getprogname, lafe_readpassphrase, lafe_warnc,
 };
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     ArchiveEntry, ArchiveMatch, ArchiveMetadata, ArchiveReadDisk, ArchiveReader, ArchiveReaderExt,
     ArchiveResult, ArchiveStatus, ArchiveWriter, ArchiveWriterExt, DiskMatcher, FilterCode,
     FormatCode, LinkResolver, MatchFlags, AE_IFREG,
@@ -1371,7 +1371,7 @@ mod tests {
 
     use rustix::fs::{utimensat, AtFlags, Timespec, Timestamps};
 
-    use libarchive_rs::compat::{LocalTimeZone, AE_IFDIR, AE_IFLNK};
+    use libarchive_pure::compat::{LocalTimeZone, AE_IFDIR, AE_IFLNK};
 
     use crate::cmdline::{parse_args, CmdlineOutcome};
 

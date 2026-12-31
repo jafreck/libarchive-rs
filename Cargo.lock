@@ -238,7 +238,7 @@ dependencies = [
 name = "libarchive-cli"
 version = "0.1.0"
 dependencies = [
- "libarchive-rs",
+ "libarchive-pure",
  "regex",
  "rustix",
  "uzers",
@@ -250,12 +250,12 @@ name = "libarchive-probe"
 version = "0.1.0"
 dependencies = [
  "base64",
- "libarchive-rs",
+ "libarchive-pure",
  "sha2",
 ]
 
 [[package]]
-name = "libarchive-rs"
+name = "libarchive-pure"
 version = "0.1.0"
 dependencies = [
  "aes",

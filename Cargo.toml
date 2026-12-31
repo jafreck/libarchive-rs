@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/libarchive-rs",
+    "crates/libarchive-pure",
     "crates/libarchive-cli",
     "crates/libarchive-probe",
 ]
@@ -20,7 +20,7 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 # Internal workspace crates
-libarchive-rs = { version = "0.1.0", path = "crates/libarchive-rs" }
+libarchive-pure = { version = "0.1.0", path = "crates/libarchive-pure" }
 
 # Audited safe-API POSIX crates
 rustix = { version = "1.1.7", default-features = false, features = ["std"] }

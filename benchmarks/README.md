@@ -8,7 +8,7 @@ A single compiled executable (`libarchive-bench --engine c|rust`) drives both en
 
 - **`benchmarks/harness/engine.h` & `benchmarks/harness/main.cpp`**: Owns the single CLI, fixture loader, authoritative 67-workload registry (names, scopes, categories, `iters`, `samples`, compression levels, thread counts), warmup/timing loop, multithreaded `ReusableBarrier` + work-stealing pool, cross-engine wire verifier, and JSON emitter.
 - **`benchmarks/harness/c_adapter.cpp`**: Thin direct C adapter calling `<archive.h>` / `<archive_entry.h>` directly.
-- **`benchmarks/rust-adapter/`**: Standalone Rust `staticlib` adapter calling `crates/libarchive-rs` directly (`[workspace]` keeps it isolated so all workspace crates in `libarchive-rs` remain strictly `#![forbid(unsafe_code)]`).
+- **`benchmarks/rust-adapter/`**: Standalone Rust `staticlib` adapter calling `crates/libarchive-pure` directly (`[workspace]` keeps it isolated so all workspace crates in `libarchive-rs` remain strictly `#![forbid(unsafe_code)]`).
 
 All tight entry/block/query loops stay inside each adapter so there is only **one vtable dispatch per timed iteration** (zero FFI overhead in inner loops and full LTO/inlining on both sides).
 

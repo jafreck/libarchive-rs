@@ -22,7 +22,7 @@ use libarchive_cli::fe::err::errno_message;
 use libarchive_cli::fe::{
     fnmatch_bytes, lafe_getline, lafe_readpassphrase, lafe_setprogname, Zeroizing, FNM_CASEFOLD,
 };
-use libarchive_rs::compat::{
+use libarchive_pure::compat::{
     support_format_zip, ArchiveEntry, ArchiveError, ArchiveReader, ArchiveResult, ArchiveStatus,
     LocalTimeZone, AE_IFDIR, AE_IFLNK, AE_IFREG,
 };
@@ -1684,7 +1684,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use libarchive_rs::compat::{set_format_zip, ArchiveWriter};
+    use libarchive_pure::compat::{set_format_zip, ArchiveWriter};
 
     static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 

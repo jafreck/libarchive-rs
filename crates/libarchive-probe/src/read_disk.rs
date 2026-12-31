@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::Path;
 
 use crate::hash::to_hex_lower;
-use libarchive_rs::compat::{ArchiveEntry, ArchiveReadDisk, ArchiveStatus, SymlinkMode};
+use libarchive_pure::compat::{ArchiveEntry, ArchiveReadDisk, ArchiveStatus, SymlinkMode};
 
 use crate::json::JsonWriter;
 use crate::{split_flag_value, ProbeError};
