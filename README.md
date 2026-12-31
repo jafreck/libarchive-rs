@@ -13,10 +13,11 @@ A 100% safe-Rust (`#![forbid(unsafe_code)]`) drop-in replacement for **[libarchi
   - *Streaming filters:* `gzip`, `bzip2`, `xz`, `lzma`, `zstd`, `lz4`, `compress`, `lzip`, `lzop`, `uuencode`, `b64encode`, and stacked filter chains.
 - **Drop-in BSD CLIs:** Ships `bsdtar`, `bsdcpio`, `bsdcat`, and `bsdunzip` backed directly by the Rust library crates.
 - **Hardened streaming extraction:** Constant-memory streaming without whole-archive buffering, TOCTOU-free dirfd-relative extraction (`*at` syscalls via `rustix`), and protections against path traversal, symlink escapes, and decompression bombs.
+- **Platform support:** Unix-only (Linux, macOS, and BSDs); Windows is not supported.
 
 ## Quickstart
 
-Requires Rust 1.89+ (2021 edition). Build the release CLI binaries from source:
+Requires Rust 1.89+ (2021 edition) on a Unix platform (Linux, macOS, or BSD; Windows is not supported). Build the release CLI binaries from source:
 
 ```sh
 cargo build --workspace --bins --all-features --locked --release
