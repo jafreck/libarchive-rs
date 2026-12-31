@@ -1,6 +1,9 @@
 # libarchive-rs
 
 [![CI](https://github.com/jafreck/libarchive-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/jafreck/libarchive-rs/actions/workflows/ci.yml)
+[![libarchive-pure on crates.io](https://img.shields.io/crates/v/libarchive-pure.svg?label=libarchive-pure)](https://crates.io/crates/libarchive-pure)
+[![libarchive-cli on crates.io](https://img.shields.io/crates/v/libarchive-cli.svg?label=libarchive-cli)](https://crates.io/crates/libarchive-cli)
+[![docs.rs](https://docs.rs/libarchive-pure/badge.svg)](https://docs.rs/libarchive-pure)
 [![License: BSD-2-Clause](https://img.shields.io/badge/license-BSD--2--Clause-blue.svg)](LICENSE)
 
 A 100% safe-Rust (`#![forbid(unsafe_code)]`) drop-in replacement for **[libarchive](https://github.com/libarchive/libarchive) 3.8.12**, shipping both the streaming archive library (**`libarchive-pure`**) and the four BSD command-line utilities (**`libarchive-cli`**: `bsdtar`, `bsdcpio`, `bsdcat`, and `bsdunzip`).
