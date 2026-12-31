@@ -22,85 +22,85 @@
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `tar_pax_write_64m` (64 MiB (8x8 MiB) PAX write) | 37.58 GiB/s | 39.58 GiB/s | **1.05× faster** | C `100.0%` / R `100.0%` | PASS |
-| `tar_pax_read_64m` (64 MiB PAX read) | 52.06 GiB/s | 52.98 GiB/s | **1.02× faster** | — | PASS |
-| `tar_pax_write_20k` (20,000-entry nested tree PAX write) | 326 MiB/s | 507 MiB/s | **1.56× faster** | C `333.6%` / R `333.6%` | PASS |
-| `tar_pax_read_20k` (20,000-entry nested tree PAX read) | 1.22 GiB/s | 1.31 GiB/s | **1.07× faster** | — | PASS |
-| `tar_pax_list_20k` (20,000-entry header-only list/skip) | 1.25 GiB/s | 1.45 GiB/s | **1.15× faster** | — | PASS |
-| `tar_pax_sparse_write` (32 MiB logical GNU sparse 1.0 write) | 29.60 GiB/s | 29.24 GiB/s | 1.01× slower | C `100.2%` / R `100.2%` | PASS |
-| `tar_pax_sparse_read` (32 MiB logical GNU sparse 1.0 read) | 50.21 GiB/s | 53.40 GiB/s | **1.06× faster** | — | PASS |
+| `tar_pax_write_64m` (64 MiB (8x8 MiB) PAX write) | 39.00 GiB/s | 48.37 GiB/s | **1.24× faster** | C `100.0%` / R `100.0%` | PASS |
+| `tar_pax_read_64m` (64 MiB PAX read) | 50.57 GiB/s | 51.27 GiB/s | **1.01× faster** | — | PASS |
+| `tar_pax_write_20k` (20,000-entry nested tree PAX write) | 329 MiB/s | 512 MiB/s | **1.56× faster** | C `333.6%` / R `333.6%` | PASS |
+| `tar_pax_read_20k` (20,000-entry nested tree PAX read) | 1.23 GiB/s | 1.29 GiB/s | **1.05× faster** | — | PASS |
+| `tar_pax_list_20k` (20,000-entry header-only list/skip) | 1.27 GiB/s | 1.43 GiB/s | **1.13× faster** | — | PASS |
+| `tar_pax_sparse_write` (32 MiB logical GNU sparse 1.0 write) | 26.77 GiB/s | 30.04 GiB/s | **1.12× faster** | C `100.2%` / R `100.2%` | PASS |
+| `tar_pax_sparse_read` (32 MiB logical GNU sparse 1.0 read) | 46.56 GiB/s | 49.26 GiB/s | **1.06× faster** | — | PASS |
 
 ## ZIP Store
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `zip_store_read_seek_64m` (64 MiB ZIP store seekable read) | 6.86 GiB/s | 27.49 GiB/s | **4.01× faster** | — | PASS |
-| `zip_store_read_stream_64m` (64 MiB ZIP store streamable read) | 1.98 GiB/s | 2.30 GiB/s | **1.16× faster** | — | PASS |
+| `zip_store_read_seek_64m` (64 MiB ZIP store seekable read) | 6.86 GiB/s | 27.36 GiB/s | **3.99× faster** | — | PASS |
+| `zip_store_read_stream_64m` (64 MiB ZIP store streamable read) | 1.97 GiB/s | 2.28 GiB/s | **1.15× faster** | — | PASS |
 
 ## Compressed TAR
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `targz_write_l6_src` (20.3 MiB real source tree tar.gz write (level 6)) | 55.0 MiB/s | 110 MiB/s | **2.00× faster** | C `32.5%` / R `32.7%` | PASS |
-| `targz_read_src` (20.3 MiB real source tree tar.gz read) | 811 MiB/s | 690 MiB/s | 1.18× slower | — | PASS |
-| `targz_write_incomp_32m` (32 MiB incompressible tar.gz write (level 6)) | 58.4 MiB/s | 67.6 MiB/s | **1.16× faster** | C `100.0%` / R `100.0%` | PASS |
-| `tarzst_write_l3_src` (20.3 MiB real source tree tar.zst write (level 3, 1T)) | 537 MiB/s | 303 MiB/s | 1.78× slower | C `28.0%` / R `27.8%` | PASS |
-| `tarzst_read_src` (20.3 MiB real source tree tar.zst read) | 1.30 GiB/s | 787 MiB/s | 1.69× slower | — | PASS |
-| `tarzst_write_incomp_32m` (32 MiB incompressible tar.zst write (level 3, 1T)) | 3.73 GiB/s | 1.60 GiB/s | 2.33× slower | C `100.0%` / R `100.0%` | PASS |
+| `targz_write_l6_src` (20.3 MiB real source tree tar.gz write (level 6)) | 55.2 MiB/s | 109 MiB/s | **1.98× faster** | C `32.5%` / R `32.7%` | PASS |
+| `targz_read_src` (20.3 MiB real source tree tar.gz read) | 812 MiB/s | 688 MiB/s | 1.18× slower | — | PASS |
+| `targz_write_incomp_32m` (32 MiB incompressible tar.gz write (level 6)) | 58.2 MiB/s | 67.7 MiB/s | **1.16× faster** | C `100.0%` / R `100.0%` | PASS |
+| `tarzst_write_l3_src` (20.3 MiB real source tree tar.zst write (level 3, 1T)) | 525 MiB/s | 341 MiB/s | 1.54× slower | C `28.0%` / R `28.0%` | PASS |
+| `tarzst_read_src` (20.3 MiB real source tree tar.zst read) | 1.30 GiB/s | 955 MiB/s | 1.39× slower | — | PASS |
+| `tarzst_write_incomp_32m` (32 MiB incompressible tar.zst write (level 3, 1T)) | 3.34 GiB/s | 1.30 GiB/s | 2.56× slower | C `100.0%` / R `100.0%` | PASS |
 | `tarxz_write_l6_src` (3.7 MiB real C source tar.xz write (level 6, 1T)) | 6.2 MiB/s | 4.6 MiB/s | 1.34× slower | C `15.0%` / R `15.0%` | PASS |
-| `tarxz_read_src` (3.7 MiB real C source tar.xz read) | 158 MiB/s | 121 MiB/s | 1.31× slower | — | PASS |
+| `tarxz_read_src` (3.7 MiB real C source tar.xz read) | 159 MiB/s | 121 MiB/s | 1.31× slower | — | PASS |
 | `tarbz2_write_l9_src` (3.7 MiB real C source tar.bz2 write (level 9)) | 19.5 MiB/s | 13.7 MiB/s | 1.42× slower | C `16.6%` / R `16.6%` | PASS |
-| `tarbz2_read_src` (3.7 MiB real C source tar.bz2 read) | 72.9 MiB/s | 64.4 MiB/s | 1.13× slower | — | PASS |
-| `tarlz4_write_src` (20.3 MiB real source tree tar.lz4 write) | 802 MiB/s | 780 MiB/s | 1.03× slower | C `46.9%` / R `47.2%` | PASS |
-| `tarlz4_read_src` (20.3 MiB real source tree tar.lz4 read) | 2.33 GiB/s | 1.87 GiB/s | 1.25× slower | — | PASS |
+| `tarbz2_read_src` (3.7 MiB real C source tar.bz2 read) | 72.9 MiB/s | 72.6 MiB/s | 1.00× (parity) | — | PASS |
+| `tarlz4_write_src` (20.3 MiB real source tree tar.lz4 write) | 802 MiB/s | 799 MiB/s | 1.00× (parity) | C `46.9%` / R `47.2%` | PASS |
+| `tarlz4_read_src` (20.3 MiB real source tree tar.lz4 read) | 2.33 GiB/s | 2.16 GiB/s | 1.08× slower | — | PASS |
 
 ## ZIP & 7-Zip
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `zip_deflate_write_src` (20.3 MiB real source tree ZIP deflate write) | 59.3 MiB/s | 104 MiB/s | **1.75× faster** | C `38.2%` / R `38.3%` | PASS |
-| `zip_deflate_read_src` (20.3 MiB real source tree ZIP deflate read) | 581 MiB/s | 560 MiB/s | 1.04× slower | — | PASS |
-| `zip_zstd_write_src` (20.3 MiB real source tree ZIP zstd write) | 110 MiB/s | 190 MiB/s | **1.72× faster** | C `37.0%` / R `37.0%` | PASS |
-| `zip_zstd_read_src` (20.3 MiB real source tree ZIP zstd read) | 822 MiB/s | 772 MiB/s | 1.06× slower | — | PASS |
-| `zip_aes256_write_src` (3.7 MiB real C source ZIP AES-256 write) | 18.7 MiB/s | 45.0 MiB/s | **2.40× faster** | C `26.9%` / R `27.1%` | PASS |
-| `zip_aes256_read_src` (3.7 MiB real C source ZIP AES-256 read) | 26.8 MiB/s | 71.1 MiB/s | **2.66× faster** | — | PASS |
-| `zip_select_1_of_20k` (Selective single-file extract from 20k-file ZIP) | 68.0 ms | 7.12 ms | **9.56× faster** | — | PASS |
-| `7zip_lzma2_write_src` (3.7 MiB real C source 7z LZMA2 write) | 6.2 MiB/s | 4.7 MiB/s | 1.30× slower | C `14.9%` / R `14.9%` | PASS |
-| `7zip_lzma2_read_src` (3.7 MiB real C source 7z LZMA2 read) | 185 MiB/s | 161 MiB/s | 1.15× slower | — | PASS |
+| `zip_deflate_write_src` (20.3 MiB real source tree ZIP deflate write) | 59.2 MiB/s | 101 MiB/s | **1.71× faster** | C `38.2%` / R `38.3%` | PASS |
+| `zip_deflate_read_src` (20.3 MiB real source tree ZIP deflate read) | 580 MiB/s | 559 MiB/s | 1.04× slower | — | PASS |
+| `zip_zstd_write_src` (20.3 MiB real source tree ZIP zstd write) | 109 MiB/s | 191 MiB/s | **1.75× faster** | C `37.0%` / R `37.0%` | PASS |
+| `zip_zstd_read_src` (20.3 MiB real source tree ZIP zstd read) | 824 MiB/s | 774 MiB/s | 1.06× slower | — | PASS |
+| `zip_aes256_write_src` (3.7 MiB real C source ZIP AES-256 write) | 18.4 MiB/s | 44.9 MiB/s | **2.44× faster** | C `26.9%` / R `27.1%` | PASS |
+| `zip_aes256_read_src` (3.7 MiB real C source ZIP AES-256 read) | 26.3 MiB/s | 70.2 MiB/s | **2.67× faster** | — | PASS |
+| `zip_select_1_of_20k` (Selective single-file extract from 20k-file ZIP) | 68.2 ms | 8.02 ms | **8.50× faster** | — | PASS |
+| `7zip_lzma2_write_src` (3.7 MiB real C source 7z LZMA2 write) | 6.3 MiB/s | 4.7 MiB/s | 1.34× slower | C `14.9%` / R `14.9%` | PASS |
+| `7zip_lzma2_read_src` (3.7 MiB real C source 7z LZMA2 read) | 185 MiB/s | 157 MiB/s | 1.18× slower | — | PASS |
 
 ## Chunked Streaming (16 KiB)
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `stream_targz_read_src` (20.3 MiB non-seekable 16 KiB chunked tar.gz read) | 775 MiB/s | 652 MiB/s | 1.19× slower | — | PASS |
-| `stream_tarzst_read_src` (20.3 MiB non-seekable 16 KiB chunked tar.zst read) | 1.30 GiB/s | 779 MiB/s | 1.71× slower | — | PASS |
-| `stream_zip_deflate_read_src` (20.3 MiB non-seekable 16 KiB chunked streamable ZIP read) | 577 MiB/s | 548 MiB/s | 1.05× slower | — | PASS |
+| `stream_targz_read_src` (20.3 MiB non-seekable 16 KiB chunked tar.gz read) | 779 MiB/s | 641 MiB/s | 1.22× slower | — | PASS |
+| `stream_tarzst_read_src` (20.3 MiB non-seekable 16 KiB chunked tar.zst read) | 1.30 GiB/s | 944 MiB/s | 1.41× slower | — | PASS |
+| `stream_zip_deflate_read_src` (20.3 MiB non-seekable 16 KiB chunked streamable ZIP read) | 579 MiB/s | 545 MiB/s | 1.06× slower | — | PASS |
 
 ## Disk I/O
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `disk_tar_create_src` (Disk-to-disk .tar create (1,638 files, 20.3 MiB)) | 212 MiB/s | 225 MiB/s | **1.06× faster** | C `114.0%` / R `114.0%` | PASS |
-| `disk_targz_create_src` (Disk-to-disk .tar.gz create (1,638 files, 20.3 MiB)) | 43.3 MiB/s | 74.5 MiB/s | **1.72× faster** | C `34.7%` / R `34.9%` | PASS |
-| `disk_tarzst_create_src` (Disk-to-disk .tar.zst create (1,638 files, 20.3 MiB)) | 256 MiB/s | 137 MiB/s | 1.87× slower | C `30.7%` / R `30.6%` | PASS |
-| `disk_tar_extract_src` (Disk-to-disk .tar secure extract (1,638 files, 20.3 MiB)) | 109 MiB/s | 135 MiB/s | **1.24× faster** | — | PASS |
-| `disk_targz_extract_src` (Disk-to-disk .tar.gz secure extract (1,638 files, 20.3 MiB)) | 95.1 MiB/s | 110 MiB/s | **1.15× faster** | — | PASS |
-| `disk_tarzst_extract_src` (Disk-to-disk .tar.zst secure extract (1,638 files, 20.3 MiB)) | 106 MiB/s | 117 MiB/s | **1.10× faster** | — | PASS |
-| `disk_zip_extract_src` (Disk-to-disk .zip secure extract (1,638 files, 20.3 MiB)) | 92.5 MiB/s | 108 MiB/s | **1.16× faster** | — | PASS |
+| `disk_tar_create_src` (Disk-to-disk .tar create (1,638 files, 20.3 MiB)) | 221 MiB/s | 228 MiB/s | **1.03× faster** | C `114.0%` / R `114.0%` | PASS |
+| `disk_targz_create_src` (Disk-to-disk .tar.gz create (1,638 files, 20.3 MiB)) | 44.1 MiB/s | 74.8 MiB/s | **1.70× faster** | C `34.7%` / R `34.9%` | PASS |
+| `disk_tarzst_create_src` (Disk-to-disk .tar.zst create (1,638 files, 20.3 MiB)) | 251 MiB/s | 193 MiB/s | 1.30× slower | C `30.7%` / R `30.7%` | PASS |
+| `disk_tar_extract_src` (Disk-to-disk .tar secure extract (1,638 files, 20.3 MiB)) | 104 MiB/s | 133 MiB/s | **1.28× faster** | — | PASS |
+| `disk_targz_extract_src` (Disk-to-disk .tar.gz secure extract (1,638 files, 20.3 MiB)) | 90.1 MiB/s | 110 MiB/s | **1.22× faster** | — | PASS |
+| `disk_tarzst_extract_src` (Disk-to-disk .tar.zst secure extract (1,638 files, 20.3 MiB)) | 101 MiB/s | 114 MiB/s | **1.13× faster** | — | PASS |
+| `disk_zip_extract_src` (Disk-to-disk .zip secure extract (1,638 files, 20.3 MiB)) | 83.7 MiB/s | 106 MiB/s | **1.26× faster** | — | PASS |
 
 ## Multithreaded Scaling
 
 | Workload | Threads | C `libarchive` (speedup) | `libarchive-rs` (speedup) | vs. C | Output Size |
 | --- | ---: | ---: | ---: | --- | --- |
-| 64 MiB `tar.zst` write (L3) | 1T | 577 MiB/s (1.00×) | 273 MiB/s (1.00×) | 2.11× slower | C `45.0%` / R `45.1%` |
-| 64 MiB `tar.zst` write (L3) | 4T | 1.87 GiB/s (3.32×) | 912 MiB/s (3.34×) | 2.10× slower | C `45.0%` / R `45.0%` |
-| 64 MiB `tar.zst` write (L3) | 8T | 2.50 GiB/s (4.44×) | 1.34 GiB/s (5.03×) | 1.87× slower | C `45.0%` / R `45.0%` |
-| 64×256 KiB `tar.gz` parallel read | 1T | 1.78 GiB/s (1.00×) | 1.64 GiB/s (1.00×) | 1.08× slower | — |
-| 64×256 KiB `tar.gz` parallel read | 4T | 6.51 GiB/s (3.67×) | 6.16 GiB/s (3.76×) | 1.06× slower | — |
-| 64×256 KiB `tar.gz` parallel read | 8T | 11.61 GiB/s (6.54×) | 11.09 GiB/s (6.77×) | 1.05× slower | — |
-| 64×256 KiB `zip` deflate parallel read | 1T | 1.78 GiB/s (1.00×) | 1.70 GiB/s (1.00×) | 1.04× slower | — |
-| 64×256 KiB `zip` deflate parallel read | 4T | 6.27 GiB/s (3.53×) | 6.12 GiB/s (3.60×) | 1.03× slower | — |
-| 64×256 KiB `zip` deflate parallel read | 8T | 10.85 GiB/s (6.11×) | 10.76 GiB/s (6.33×) | 1.01× slower | — |
+| 64 MiB `tar.zst` write (L3) | 1T | 586 MiB/s (1.00×) | 295 MiB/s (1.00×) | 1.98× slower | C `45.0%` / R `45.0%` |
+| 64 MiB `tar.zst` write (L3) | 4T | 1.84 GiB/s (3.21×) | 0.98 GiB/s (3.40×) | 1.87× slower | C `45.0%` / R `45.0%` |
+| 64 MiB `tar.zst` write (L3) | 8T | 2.42 GiB/s (4.22×) | 1.38 GiB/s (4.79×) | 1.75× slower | C `45.0%` / R `45.0%` |
+| 64×256 KiB `tar.gz` parallel read | 1T | 1.77 GiB/s (1.00×) | 1.58 GiB/s (1.00×) | 1.12× slower | — |
+| 64×256 KiB `tar.gz` parallel read | 4T | 6.37 GiB/s (3.60×) | 6.04 GiB/s (3.81×) | 1.06× slower | — |
+| 64×256 KiB `tar.gz` parallel read | 8T | 11.15 GiB/s (6.30×) | 10.62 GiB/s (6.71×) | 1.05× slower | — |
+| 64×256 KiB `zip` deflate parallel read | 1T | 1.80 GiB/s (1.00×) | 1.66 GiB/s (1.00×) | 1.09× slower | — |
+| 64×256 KiB `zip` deflate parallel read | 4T | 6.21 GiB/s (3.44×) | 6.07 GiB/s (3.66×) | 1.02× slower | — |
+| 64×256 KiB `zip` deflate parallel read | 8T | 10.81 GiB/s (5.99×) | 10.47 GiB/s (6.32×) | 1.03× slower | — |
 
 ## Peak Memory (Isolated Subprocess RSS)
 
@@ -108,12 +108,12 @@ Each engine runs in a fresh isolated subprocess for one pass; `ru_maxrss` report
 
 | Workload | C `libarchive` Peak RSS | `libarchive-rs` Peak RSS | Delta |
 | --- | ---: | ---: | ---: |
-| `tar.gz` 20.3 MiB chunked read | 9.2 MiB | 9.8 MiB | +0.6 MiB |
-| `tar.zst` 20.3 MiB chunked read | 10.9 MiB | 11.8 MiB | +0.8 MiB |
+| `tar.gz` 20.3 MiB chunked read | 9.1 MiB | 9.8 MiB | +0.7 MiB |
+| `tar.zst` 20.3 MiB chunked read | 10.9 MiB | 11.9 MiB | +1.0 MiB |
 | `zip` 20.3 MiB chunked read | 10.5 MiB | 11.2 MiB | +0.7 MiB |
-| Disk `.tar` extract (1,638 files) | 2.7 MiB | 3.6 MiB | +0.9 MiB |
-| Disk `.tar.gz` create (1,638 files) | 3.1 MiB | 5.1 MiB | +2.0 MiB |
-| Disk `.tar.zst` extract (1,638 files) | 5.4 MiB | 6.7 MiB | +1.3 MiB |
+| Disk `.tar` extract (1,638 files) | 2.7 MiB | 3.5 MiB | +0.8 MiB |
+| Disk `.tar.gz` create (1,638 files) | 3.2 MiB | 5.1 MiB | +2.0 MiB |
+| Disk `.tar.zst` extract (1,638 files) | 5.4 MiB | 6.8 MiB | +1.4 MiB |
 
 ## Extended Suite (Secondary Formats & Internal Subsystems)
 
@@ -123,106 +123,106 @@ Excluded from the README summary so niche/legacy formats and internal microbench
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `cpio_newc_write_5k` (5,000-entry CPIO newc write) | 1.75 GiB/s | 2.60 GiB/s | **1.48× faster** | C `120.0%` / R `120.0%` | PASS |
-| `cpio_newc_read_5k` (5,000-entry CPIO newc read) | 2.06 GiB/s | 1.85 GiB/s | 1.11× slower | — | PASS |
-| `ar_bsd_write_8m` (500-member (8 MiB) BSD ar write) | 21.17 GiB/s | 21.94 GiB/s | **1.04× faster** | C `100.3%` / R `100.3%` | PASS |
-| `ar_bsd_read_8m` (500-member (8 MiB) BSD ar read) | 37.83 GiB/s | 39.73 GiB/s | **1.05× faster** | — | PASS |
-| `iso9660_write_4m` (500-file (4 MiB) ISO9660 write) | 1.16 GiB/s | 987 MiB/s | 1.20× slower | C `114.2%` / R `114.2%` | PASS |
-| `iso9660_read_4m` (500-file (4 MiB) ISO9660 read) | 1.20 GiB/s | 13.54 GiB/s | **11.33× faster** | — | PASS |
-| `mtree_write_5k` (5,000-entry mtree manifest write) | 647 MiB/s | 995 MiB/s | **1.54× faster** | C `17.0%` / R `17.0%` | PASS |
-| `mtree_read_5k` (5,000-entry mtree manifest read) | 480 MiB/s | 546 MiB/s | **1.14× faster** | — | PASS |
-| `xar_none_write_4m` (4 MiB XAR write) | 328 MiB/s | 397 MiB/s | **1.21× faster** | C `100.5%` / R `100.5%` | PASS |
-| `xar_none_read_4m` (4 MiB XAR read) | 505 MiB/s | 710 MiB/s | **1.41× faster** | — | PASS |
-| `warc_write_4m` (400-record (4 MiB) WARC write) | 4.20 GiB/s | 8.40 GiB/s | **2.00× faster** | C `102.4%` / R `102.4%` | PASS |
-| `warc_read_4m` (400-record (4 MiB) WARC read) | 1.47 GiB/s | 8.78 GiB/s | **5.96× faster** | — | PASS |
-| `tarZ_write_8m` (8 MiB tar.Z (LZW) write) | 76.9 MiB/s | 67.2 MiB/s | 1.14× slower | C `47.2%` / R `47.2%` | PASS |
-| `tarZ_read_8m` (8 MiB tar.Z (LZW) read) | 207 MiB/s | 203 MiB/s | 1.02× slower | — | PASS |
-| `tarb64_write_8m` (8 MiB tar.b64 encode) | 308 MiB/s | 2.04 GiB/s | **6.80× faster** | C `135.6%` / R `135.6%` | PASS |
-| `tarb64_read_8m` (8 MiB tar.b64 decode) | 844 MiB/s | 1.99 GiB/s | **2.41× faster** | — | PASS |
-| `7zip_ppmd_write_2m` (2 MiB 7zip PPMd7 write) | 15.3 MiB/s | 13.0 MiB/s | 1.18× slower | C `26.8%` / R `26.8%` | PASS |
-| `7zip_ppmd_read_2m` (2 MiB 7zip PPMd7 read) | 13.2 MiB/s | 11.4 MiB/s | 1.15× slower | — | PASS |
+| `cpio_newc_write_5k` (5,000-entry CPIO newc write) | 1.71 GiB/s | 2.43 GiB/s | **1.42× faster** | C `120.0%` / R `120.0%` | PASS |
+| `cpio_newc_read_5k` (5,000-entry CPIO newc read) | 2.06 GiB/s | 1.80 GiB/s | 1.15× slower | — | PASS |
+| `ar_bsd_write_8m` (500-member (8 MiB) BSD ar write) | 21.68 GiB/s | 22.95 GiB/s | **1.06× faster** | C `100.3%` / R `100.3%` | PASS |
+| `ar_bsd_read_8m` (500-member (8 MiB) BSD ar read) | 38.43 GiB/s | 41.73 GiB/s | **1.09× faster** | — | PASS |
+| `iso9660_write_4m` (500-file (4 MiB) ISO9660 write) | 1.06 GiB/s | 960 MiB/s | 1.13× slower | C `114.2%` / R `114.2%` | PASS |
+| `iso9660_read_4m` (500-file (4 MiB) ISO9660 read) | 1.18 GiB/s | 13.43 GiB/s | **11.42× faster** | — | PASS |
+| `mtree_write_5k` (5,000-entry mtree manifest write) | 646 MiB/s | 0.99 GiB/s | **1.57× faster** | C `17.0%` / R `17.0%` | PASS |
+| `mtree_read_5k` (5,000-entry mtree manifest read) | 480 MiB/s | 555 MiB/s | **1.16× faster** | — | PASS |
+| `xar_none_write_4m` (4 MiB XAR write) | 312 MiB/s | 390 MiB/s | **1.25× faster** | C `100.5%` / R `100.5%` | PASS |
+| `xar_none_read_4m` (4 MiB XAR read) | 507 MiB/s | 711 MiB/s | **1.40× faster** | — | PASS |
+| `warc_write_4m` (400-record (4 MiB) WARC write) | 4.19 GiB/s | 7.94 GiB/s | **1.89× faster** | C `102.4%` / R `102.4%` | PASS |
+| `warc_read_4m` (400-record (4 MiB) WARC read) | 1.47 GiB/s | 8.63 GiB/s | **5.87× faster** | — | PASS |
+| `tarZ_write_8m` (8 MiB tar.Z (LZW) write) | 76.2 MiB/s | 67.1 MiB/s | 1.14× slower | C `47.2%` / R `47.2%` | PASS |
+| `tarZ_read_8m` (8 MiB tar.Z (LZW) read) | 206 MiB/s | 205 MiB/s | 1.00× (parity) | — | PASS |
+| `tarb64_write_8m` (8 MiB tar.b64 encode) | 301 MiB/s | 2.05 GiB/s | **6.99× faster** | C `135.6%` / R `135.6%` | PASS |
+| `tarb64_read_8m` (8 MiB tar.b64 decode) | 863 MiB/s | 2.00 GiB/s | **2.37× faster** | — | PASS |
+| `7zip_ppmd_write_2m` (2 MiB 7zip PPMd7 write) | 15.6 MiB/s | 13.2 MiB/s | 1.18× slower | C `26.8%` / R `26.8%` | PASS |
+| `7zip_ppmd_read_2m` (2 MiB 7zip PPMd7 read) | 13.1 MiB/s | 11.1 MiB/s | 1.18× slower | — | PASS |
 
 ### Internal Subsystems
 
 | Workload | C `libarchive` | `libarchive-rs` | vs. C | Output Size (Write) | Parity |
 | --- | ---: | ---: | --- | --- | --- |
-| `autodetect_open_200` (200 cold format+filter auto-detect opens) | 1.24 ms | 0.500 ms | **2.48× faster** | — | PASS |
-| `match_glob_mtime_50k` (50k ArchiveMatch glob+mtime evals) | 31.9 ms | 32.3 ms | 1.01× slower | — | PASS |
-| `linkresolver_tar_50k` (50k LinkResolver (tar strategy)) | 12.9 ms | 11.3 ms | **1.14× faster** | — | PASS |
-| `linkresolver_newc_50k` (50k LinkResolver (newc deferred)) | 13.7 ms | 12.8 ms | **1.07× faster** | — | PASS |
+| `autodetect_open_200` (200 cold format+filter auto-detect opens) | 1.25 ms | 0.447 ms | **2.79× faster** | — | PASS |
+| `match_glob_mtime_50k` (50k ArchiveMatch glob+mtime evals) | 32.2 ms | 34.2 ms | 1.06× slower | — | PASS |
+| `linkresolver_tar_50k` (50k LinkResolver (tar strategy)) | 13.1 ms | 11.1 ms | **1.17× faster** | — | PASS |
+| `linkresolver_newc_50k` (50k LinkResolver (newc deferred)) | 13.4 ms | 12.6 ms | **1.06× faster** | — | PASS |
 
 ## Detailed Latency Distribution (Median / IQR / p95)
 
 | Workload | Samples | C med / IQR / p95 (ms) | Rust med / IQR / p95 (ms) | 95% CI (`Rust / C`) |
 | --- | ---: | ---: | ---: | --- |
-| `tar_pax_write_64m` | 20 | 1.66 / 0.148 / 1.94 | 1.58 / 0.263 / 1.71 | `[0.85, 1.01]` |
-| `tar_pax_read_64m` | 20 | 1.20 / 0.059 / 1.26 | 1.18 / 0.045 / 1.24 | `[0.95, 1.00]` |
-| `tar_pax_write_20k` | 20 | 44.0 / 1.58 / 46.1 | 28.2 / 0.852 / 32.3 | `[0.63, 0.65]` |
-| `tar_pax_read_20k` | 20 | 11.5 / 0.519 / 12.1 | 10.7 / 0.186 / 11.0 | `[0.91, 0.95]` |
-| `tar_pax_list_20k` | 20 | 11.2 / 0.451 / 12.0 | 9.67 / 0.121 / 9.82 | `[0.85, 0.88]` |
-| `tar_pax_sparse_write` | 20 | 0.132 / 0.007 / 0.145 | 0.134 / 0.009 / 0.156 | `[0.97, 1.05]` |
-| `tar_pax_sparse_read` | 20 | 0.078 / 0.011 / 0.085 | 0.073 / 0.017 / 0.121 | `[0.87, 1.09]` |
-| `zip_store_read_seek_64m` | 20 | 9.11 / 0.502 / 9.21 | 2.27 / 0.097 / 3.00 | `[0.25, 0.26]` |
-| `zip_store_read_stream_64m` | 20 | 31.6 / 0.378 / 32.0 | 27.2 / 0.462 / 28.2 | `[0.85, 0.87]` |
-| `targz_write_l6_src` | 20 | 369 / 8.10 / 438 | 185 / 0.784 / 188 | `[0.49, 0.50]` |
-| `targz_read_src` | 20 | 25.0 / 0.376 / 34.1 | 29.4 / 0.043 / 29.5 | `[1.16, 1.18]` |
-| `targz_write_incomp_32m` | 20 | 548 / 4.13 / 573 | 473 / 3.82 / 481 | `[0.86, 0.87]` |
-| `tarzst_write_l3_src` | 20 | 37.8 / 1.01 / 39.4 | 67.0 / 0.844 / 70.1 | `[1.75, 1.80]` |
-| `tarzst_read_src` | 20 | 15.2 / 0.110 / 15.4 | 25.8 / 0.187 / 25.9 | `[1.69, 1.70]` |
-| `tarzst_write_incomp_32m` | 20 | 8.38 / 0.557 / 9.77 | 19.5 / 0.615 / 19.9 | `[2.24, 2.39]` |
-| `tarxz_write_l6_src` | 20 | 600 / 14.0 / 652 | 804 / 30.1 / 870 | `[1.32, 1.38]` |
-| `tarxz_read_src` | 20 | 23.3 / 0.055 / 23.5 | 30.5 / 0.377 / 32.0 | `[1.30, 1.31]` |
-| `tarbz2_write_l9_src` | 20 | 190 / 4.53 / 209 | 270 / 8.91 / 305 | `[1.40, 1.46]` |
-| `tarbz2_read_src` | 20 | 50.7 / 0.153 / 51.3 | 57.5 / 0.537 / 58.9 | `[1.13, 1.14]` |
-| `tarlz4_write_src` | 20 | 25.3 / 0.200 / 25.7 | 26.0 / 0.095 / 26.4 | `[1.02, 1.03]` |
-| `tarlz4_read_src` | 20 | 8.49 / 0.014 / 8.55 | 10.6 / 0.050 / 10.6 | `[1.24, 1.25]` |
-| `zip_deflate_write_src` | 20 | 342 / 2.09 / 345 | 195 / 2.12 / 197 | `[0.57, 0.57]` |
-| `zip_deflate_read_src` | 20 | 34.9 / 0.175 / 35.7 | 36.2 / 0.177 / 37.1 | `[1.03, 1.04]` |
-| `zip_zstd_write_src` | 20 | 184 / 6.18 / 202 | 107 / 0.740 / 108 | `[0.57, 0.59]` |
-| `zip_zstd_read_src` | 20 | 24.7 / 0.210 / 25.4 | 26.3 / 0.243 / 27.1 | `[1.06, 1.07]` |
-| `zip_aes256_write_src` | 20 | 198 / 4.42 / 202 | 82.1 / 0.477 / 83.0 | `[0.41, 0.42]` |
-| `zip_aes256_read_src` | 20 | 138 / 4.05 / 141 | 52.0 / 1.71 / 54.1 | `[0.37, 0.38]` |
-| `zip_select_1_of_20k` | 20 | 68.0 / 1.47 / 68.9 | 7.12 / 0.186 / 7.23 | `[0.10, 0.11]` |
-| `7zip_lzma2_write_src` | 20 | 599 / 82.3 / 732 | 782 / 32.8 / 842 | `[1.17, 1.35]` |
-| `7zip_lzma2_read_src` | 20 | 20.0 / 0.101 / 20.2 | 22.9 / 0.621 / 23.9 | `[1.14, 1.17]` |
-| `stream_targz_read_src` | 20 | 26.2 / 0.334 / 26.5 | 31.1 / 0.280 / 31.4 | `[1.18, 1.19]` |
-| `stream_tarzst_read_src` | 20 | 15.2 / 0.146 / 15.6 | 26.0 / 0.228 / 26.8 | `[1.70, 1.72]` |
-| `stream_zip_deflate_read_src` | 20 | 35.2 / 0.439 / 35.6 | 37.0 / 0.222 / 37.5 | `[1.05, 1.06]` |
-| `mt_tarzst_write_64m_1t` | 20 | 111 / 4.13 / 117 | 235 / 6.18 / 263 | `[2.08, 2.17]` |
-| `mt_tarzst_write_64m_4t` | 20 | 33.4 / 0.679 / 34.6 | 70.2 / 8.56 / 73.5 | `[1.93, 2.17]` |
-| `mt_tarzst_write_64m_8t` | 20 | 25.0 / 2.72 / 28.7 | 46.7 / 2.99 / 56.2 | `[1.72, 1.93]` |
-| `mt_targz_read_64_1t` | 20 | 8.80 / 0.685 / 9.30 | 9.54 / 0.292 / 10.2 | `[1.05, 1.12]` |
-| `mt_targz_read_64_4t` | 20 | 2.40 / 0.071 / 2.50 | 2.54 / 0.053 / 2.65 | `[1.04, 1.08]` |
-| `mt_targz_read_64_8t` | 20 | 1.35 / 0.111 / 1.49 | 1.41 / 0.114 / 1.57 | `[1.00, 1.11]` |
-| `mt_zip_read_64_1t` | 20 | 8.80 / 0.323 / 9.10 | 9.19 / 0.184 / 9.82 | `[1.04, 1.07]` |
-| `mt_zip_read_64_4t` | 20 | 2.49 / 0.079 / 2.57 | 2.55 / 0.055 / 2.65 | `[1.00, 1.04]` |
-| `mt_zip_read_64_8t` | 20 | 1.44 / 0.106 / 1.62 | 1.45 / 0.099 / 1.55 | `[0.96, 1.04]` |
-| `disk_tar_create_src` | 20 | 95.7 / 13.0 / 107 | 90.1 / 14.3 / 104 | `[0.87, 1.05]` |
-| `disk_targz_create_src` | 20 | 468 / 14.2 / 548 | 272 / 14.1 / 282 | `[0.56, 0.59]` |
-| `disk_tarzst_create_src` | 20 | 79.4 / 4.39 / 105 | 148 / 10.6 / 160 | `[1.78, 1.93]` |
-| `disk_tar_extract_src` | 20 | 185 / 6.30 / 197 | 150 / 4.77 / 156 | `[0.80, 0.83]` |
-| `disk_targz_extract_src` | 20 | 213 / 12.0 / 229 | 185 / 11.4 / 199 | `[0.83, 0.89]` |
-| `disk_tarzst_extract_src` | 20 | 191 / 8.02 / 212 | 173 / 7.27 / 179 | `[0.88, 0.93]` |
-| `disk_zip_extract_src` | 20 | 219 / 5.94 / 253 | 189 / 10.8 / 202 | `[0.84, 0.88]` |
-| `cpio_newc_write_5k` | 20 | 1.94 / 0.315 / 2.37 | 1.31 / 0.136 / 1.59 | `[0.62, 0.74]` |
-| `cpio_newc_read_5k` | 20 | 1.66 / 0.037 / 1.72 | 1.85 / 0.046 / 1.92 | `[1.10, 1.13]` |
-| `ar_bsd_write_8m` | 20 | 0.394 / 0.016 / 0.417 | 0.380 / 0.071 / 0.561 | `[0.92, 1.08]` |
-| `ar_bsd_read_8m` | 20 | 0.221 / 0.005 / 0.228 | 0.210 / 0.010 / 0.226 | `[0.93, 0.99]` |
-| `iso9660_write_4m` | 20 | 3.30 / 1.10 / 6.11 | 3.96 / 1.98 / 7.42 | `[0.99, 1.54]` |
-| `iso9660_read_4m` | 20 | 3.19 / 0.167 / 3.45 | 0.282 / 0.009 / 0.293 | `[0.09, 0.09]` |
-| `mtree_write_5k` | 20 | 5.40 / 0.055 / 5.65 | 3.51 / 0.150 / 3.68 | `[0.64, 0.66]` |
-| `mtree_read_5k` | 20 | 7.27 / 0.050 / 7.36 | 6.39 / 0.099 / 6.54 | `[0.87, 0.88]` |
-| `xar_none_write_4m` | 20 | 11.9 / 0.669 / 13.8 | 9.85 / 0.573 / 12.0 | `[0.81, 0.86]` |
-| `xar_none_read_4m` | 20 | 7.74 / 0.049 / 7.85 | 5.50 / 0.099 / 5.69 | `[0.71, 0.72]` |
-| `warc_write_4m` | 20 | 0.908 / 0.045 / 1.01 | 0.454 / 0.013 / 0.470 | `[0.48, 0.51]` |
-| `warc_read_4m` | 20 | 2.59 / 0.031 / 2.88 | 0.435 / 0.007 / 0.445 | `[0.17, 0.17]` |
-| `tarZ_write_8m` | 20 | 104 / 0.786 / 106 | 119 / 1.35 / 129 | `[1.14, 1.15]` |
-| `tarZ_read_8m` | 20 | 38.6 / 0.329 / 38.8 | 39.4 / 0.381 / 39.7 | `[1.01, 1.03]` |
-| `tarb64_write_8m` | 20 | 26.0 / 0.371 / 26.6 | 3.82 / 0.125 / 3.90 | `[0.14, 0.15]` |
-| `tarb64_read_8m` | 20 | 9.48 / 0.314 / 9.78 | 3.93 / 0.080 / 4.14 | `[0.41, 0.43]` |
-| `7zip_ppmd_write_2m` | 20 | 131 / 6.42 / 145 | 153 / 6.63 / 178 | `[1.14, 1.21]` |
-| `7zip_ppmd_read_2m` | 20 | 151 / 0.755 / 160 | 175 / 2.48 / 232 | `[1.15, 1.17]` |
-| `autodetect_open_200` | 20 | 1.24 / 0.022 / 1.27 | 0.500 / 0.026 / 0.551 | `[0.40, 0.41]` |
-| `match_glob_mtime_50k` | 20 | 31.9 / 0.419 / 32.8 | 32.3 / 2.27 / 34.1 | `[0.98, 1.04]` |
-| `linkresolver_tar_50k` | 20 | 12.9 / 0.365 / 13.5 | 11.3 / 0.101 / 11.8 | `[0.86, 0.88]` |
-| `linkresolver_newc_50k` | 20 | 13.7 / 0.909 / 14.2 | 12.8 / 0.088 / 12.9 | `[0.91, 0.97]` |
+| `tar_pax_write_64m` | 20 | 1.60 / 0.368 / 2.06 | 1.29 / 0.031 / 1.36 | `[0.77, 0.97]` |
+| `tar_pax_read_64m` | 20 | 1.24 / 0.084 / 1.71 | 1.22 / 0.082 / 1.33 | `[0.96, 1.04]` |
+| `tar_pax_write_20k` | 20 | 43.6 / 0.561 / 44.0 | 28.0 / 0.780 / 28.9 | `[0.64, 0.65]` |
+| `tar_pax_read_20k` | 20 | 11.4 / 0.044 / 11.4 | 10.8 / 0.129 / 11.2 | `[0.95, 0.96]` |
+| `tar_pax_list_20k` | 20 | 11.0 / 0.056 / 11.1 | 9.76 / 0.070 / 9.91 | `[0.88, 0.89]` |
+| `tar_pax_sparse_write` | 20 | 0.146 / 0.011 / 0.157 | 0.130 / 0.007 / 0.142 | `[0.87, 0.93]` |
+| `tar_pax_sparse_read` | 20 | 0.084 / 0.006 / 0.095 | 0.079 / 0.031 / 0.145 | `[0.87, 1.24]` |
+| `zip_store_read_seek_64m` | 20 | 9.11 / 0.069 / 9.37 | 2.28 / 0.065 / 2.34 | `[0.25, 0.25]` |
+| `zip_store_read_stream_64m` | 20 | 31.7 / 0.071 / 31.9 | 27.4 / 0.162 / 28.1 | `[0.87, 0.87]` |
+| `targz_write_l6_src` | 20 | 367 / 1.63 / 370 | 185 / 3.00 / 193 | `[0.50, 0.51]` |
+| `targz_read_src` | 20 | 25.0 / 0.126 / 25.1 | 29.5 / 0.532 / 30.5 | `[1.18, 1.20]` |
+| `targz_write_incomp_32m` | 20 | 550 / 6.42 / 557 | 472 / 2.26 / 479 | `[0.85, 0.86]` |
+| `tarzst_write_l3_src` | 20 | 38.6 / 1.02 / 40.1 | 59.5 / 3.07 / 66.4 | `[1.50, 1.57]` |
+| `tarzst_read_src` | 20 | 15.2 / 0.027 / 15.3 | 21.2 / 0.094 / 21.5 | `[1.39, 1.40]` |
+| `tarzst_write_incomp_32m` | 20 | 9.35 / 1.72 / 11.1 | 24.0 / 2.71 / 27.7 | `[2.29, 2.77]` |
+| `tarxz_write_l6_src` | 20 | 600 / 15.4 / 630 | 804 / 42.9 / 959 | `[1.32, 1.40]` |
+| `tarxz_read_src` | 20 | 23.3 / 0.057 / 23.5 | 30.5 / 0.073 / 30.7 | `[1.31, 1.31]` |
+| `tarbz2_write_l9_src` | 20 | 190 / 0.478 / 192 | 270 / 3.37 / 280 | `[1.42, 1.44]` |
+| `tarbz2_read_src` | 20 | 50.8 / 0.403 / 51.6 | 51.0 / 0.436 / 52.7 | `[1.00, 1.01]` |
+| `tarlz4_write_src` | 20 | 25.3 / 0.053 / 25.4 | 25.4 / 0.221 / 25.7 | `[1.00, 1.01]` |
+| `tarlz4_read_src` | 20 | 8.51 / 0.023 / 8.59 | 9.17 / 0.050 / 9.29 | `[1.08, 1.08]` |
+| `zip_deflate_write_src` | 20 | 343 / 2.28 / 347 | 200 / 1.98 / 208 | `[0.58, 0.59]` |
+| `zip_deflate_read_src` | 20 | 35.0 / 0.136 / 35.4 | 36.3 / 0.069 / 36.5 | `[1.03, 1.04]` |
+| `zip_zstd_write_src` | 20 | 186 / 7.37 / 199 | 106 / 0.257 / 108 | `[0.56, 0.58]` |
+| `zip_zstd_read_src` | 20 | 24.6 / 0.188 / 25.0 | 26.2 / 0.216 / 27.5 | `[1.06, 1.07]` |
+| `zip_aes256_write_src` | 20 | 201 / 3.08 / 206 | 82.4 / 0.302 / 82.9 | `[0.41, 0.41]` |
+| `zip_aes256_read_src` | 20 | 141 / 1.54 / 143 | 52.7 / 0.779 / 53.7 | `[0.37, 0.38]` |
+| `zip_select_1_of_20k` | 20 | 68.2 / 0.410 / 68.6 | 8.02 / 0.156 / 8.22 | `[0.12, 0.12]` |
+| `7zip_lzma2_write_src` | 20 | 588 / 5.84 / 606 | 787 / 24.3 / 829 | `[1.32, 1.36]` |
+| `7zip_lzma2_read_src` | 20 | 20.0 / 0.143 / 20.7 | 23.5 / 0.308 / 24.1 | `[1.17, 1.19]` |
+| `stream_targz_read_src` | 20 | 26.0 / 0.204 / 26.4 | 31.7 / 1.16 / 32.7 | `[1.20, 1.24]` |
+| `stream_tarzst_read_src` | 20 | 15.2 / 0.148 / 15.5 | 21.5 / 0.138 / 21.8 | `[1.40, 1.42]` |
+| `stream_zip_deflate_read_src` | 20 | 35.0 / 0.253 / 35.5 | 37.2 / 0.295 / 37.6 | `[1.06, 1.07]` |
+| `mt_tarzst_write_64m_1t` | 20 | 109 / 3.21 / 114 | 217 / 6.61 / 225 | `[1.95, 2.02]` |
+| `mt_tarzst_write_64m_4t` | 20 | 34.0 / 1.06 / 34.8 | 63.7 / 6.59 / 86.2 | `[1.84, 1.96]` |
+| `mt_tarzst_write_64m_8t` | 20 | 25.9 / 2.80 / 28.5 | 45.3 / 3.43 / 50.5 | `[1.67, 1.87]` |
+| `mt_targz_read_64_1t` | 20 | 8.82 / 0.718 / 9.48 | 9.87 / 0.657 / 10.5 | `[1.07, 1.16]` |
+| `mt_targz_read_64_4t` | 20 | 2.45 / 0.084 / 2.54 | 2.59 / 0.072 / 2.74 | `[1.03, 1.08]` |
+| `mt_targz_read_64_8t` | 20 | 1.40 / 0.088 / 1.56 | 1.47 / 0.085 / 1.63 | `[1.01, 1.08]` |
+| `mt_zip_read_64_1t` | 20 | 8.66 / 0.386 / 9.18 | 9.42 / 0.446 / 9.87 | `[1.05, 1.11]` |
+| `mt_zip_read_64_4t` | 20 | 2.52 / 0.132 / 2.65 | 2.57 / 0.125 / 2.71 | `[1.00, 1.06]` |
+| `mt_zip_read_64_8t` | 20 | 1.45 / 0.124 / 1.54 | 1.49 / 0.099 / 1.59 | `[0.99, 1.07]` |
+| `disk_tar_create_src` | 20 | 91.8 / 13.2 / 111 | 88.9 / 14.5 / 150 | `[0.89, 1.07]` |
+| `disk_targz_create_src` | 20 | 460 / 12.1 / 485 | 271 / 5.81 / 278 | `[0.58, 0.59]` |
+| `disk_tarzst_create_src` | 20 | 80.8 / 3.88 / 84.7 | 105 / 4.62 / 111 | `[1.27, 1.35]` |
+| `disk_tar_extract_src` | 20 | 196 / 14.6 / 255 | 153 / 4.47 / 159 | `[0.75, 0.80]` |
+| `disk_targz_extract_src` | 20 | 225 / 20.5 / 241 | 185 / 3.83 / 195 | `[0.79, 0.86]` |
+| `disk_tarzst_extract_src` | 20 | 201 / 26.4 / 242 | 179 / 24.5 / 202 | `[0.81, 0.96]` |
+| `disk_zip_extract_src` | 20 | 242 / 21.7 / 267 | 192 / 9.44 / 203 | `[0.76, 0.82]` |
+| `cpio_newc_write_5k` | 20 | 1.99 / 0.301 / 2.34 | 1.40 / 0.145 / 1.73 | `[0.65, 0.75]` |
+| `cpio_newc_read_5k` | 20 | 1.65 / 0.041 / 1.80 | 1.90 / 0.110 / 1.99 | `[1.11, 1.17]` |
+| `ar_bsd_write_8m` | 20 | 0.385 / 0.009 / 0.447 | 0.363 / 0.027 / 0.393 | `[0.92, 0.98]` |
+| `ar_bsd_read_8m` | 20 | 0.217 / 0.002 / 0.225 | 0.200 / 0.014 / 0.220 | `[0.91, 0.96]` |
+| `iso9660_write_4m` | 20 | 3.60 / 1.23 / 5.59 | 4.07 / 0.428 / 6.62 | `[0.89, 1.21]` |
+| `iso9660_read_4m` | 20 | 3.25 / 0.259 / 3.50 | 0.284 / 0.006 / 0.299 | `[0.08, 0.09]` |
+| `mtree_write_5k` | 20 | 5.40 / 0.064 / 5.52 | 3.44 / 0.103 / 3.80 | `[0.63, 0.65]` |
+| `mtree_read_5k` | 20 | 7.27 / 0.051 / 7.42 | 6.28 / 0.079 / 6.52 | `[0.86, 0.87]` |
+| `xar_none_write_4m` | 20 | 12.5 / 1.11 / 15.4 | 10.0 / 0.411 / 11.3 | `[0.77, 0.83]` |
+| `xar_none_read_4m` | 20 | 7.70 / 0.012 / 7.74 | 5.49 / 0.177 / 5.80 | `[0.71, 0.73]` |
+| `warc_write_4m` | 20 | 0.910 / 0.033 / 1.05 | 0.481 / 0.045 / 0.562 | `[0.51, 0.55]` |
+| `warc_read_4m` | 20 | 2.60 / 0.057 / 2.86 | 0.442 / 0.019 / 0.459 | `[0.17, 0.17]` |
+| `tarZ_write_8m` | 20 | 105 / 0.990 / 106 | 119 / 0.944 / 121 | `[1.13, 1.15]` |
+| `tarZ_read_8m` | 20 | 38.8 / 0.409 / 39.4 | 39.0 / 0.212 / 39.5 | `[1.00, 1.01]` |
+| `tarb64_write_8m` | 20 | 26.6 / 0.400 / 27.0 | 3.81 / 0.247 / 4.01 | `[0.14, 0.15]` |
+| `tarb64_read_8m` | 20 | 9.27 / 0.354 / 9.91 | 3.91 / 0.079 / 4.19 | `[0.41, 0.43]` |
+| `7zip_ppmd_write_2m` | 20 | 129 / 7.07 / 142 | 152 / 14.4 / 183 | `[1.12, 1.25]` |
+| `7zip_ppmd_read_2m` | 20 | 152 / 3.17 / 161 | 180 / 6.09 / 187 | `[1.16, 1.20]` |
+| `autodetect_open_200` | 20 | 1.25 / 0.025 / 1.30 | 0.447 / 0.016 / 0.468 | `[0.36, 0.37]` |
+| `match_glob_mtime_50k` | 20 | 32.2 / 0.879 / 33.6 | 34.2 / 2.46 / 35.5 | `[1.03, 1.09]` |
+| `linkresolver_tar_50k` | 20 | 13.1 / 0.500 / 13.6 | 11.1 / 0.343 / 11.6 | `[0.83, 0.87]` |
+| `linkresolver_newc_50k` | 20 | 13.4 / 0.326 / 13.7 | 12.6 / 0.311 / 13.0 | `[0.92, 0.96]` |
