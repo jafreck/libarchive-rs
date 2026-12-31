@@ -49,8 +49,8 @@ const MAX_SELECTORS: usize = 18_002;
 const MAX_ALPHA_SIZE: usize = 258;
 /// Maximum Huffman code length allowed by bzip2.
 const MAX_CODE_LEN: usize = 20;
-/// Fast prefix lookup width in bits (256-entry table per Huffman group).
-const FAST_BITS: usize = 8;
+/// Fast prefix lookup width in bits (1024-entry table per Huffman group).
+const FAST_BITS: usize = 10;
 /// Number of symbols encoded per Huffman selector group.
 const GROUP_SIZE: usize = 50;
 
@@ -58,8 +58,8 @@ const GROUP_SIZE: usize = 50;
 // Bzip2 CRC-32 (MSB-first polynomial 0x04C11DB7)
 // ---------------------------------------------------------------------------
 
-const fn build_bz2_crc_table() -> [u32; 256] {
-    let mut table = [0u32; 256];
+const fn build_bz2_crc_tables() -> [[u32; 256]; 8] {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = (i as u32) << 24;
@@ -72,13 +72,23 @@ const fn build_bz2_crc_table() -> [u32; 256] {
             }
             j += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut k = 0usize;
+        while k < 256 {
+            let prev = tables[t - 1][k];
+            tables[t][k] = (prev << 8) ^ tables[0][(prev >> 24) as usize];
+            k += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-static BZ2_CRC_TABLE: [u32; 256] = build_bz2_crc_table();
+static BZ2_CRC_TABLES: [[u32; 256]; 8] = build_bz2_crc_tables();
 
 #[derive(Debug, Clone, Copy)]
 struct Bz2Crc32 {
@@ -92,17 +102,24 @@ impl Bz2Crc32 {
     }
 
     #[inline]
-    fn update_byte(&mut self, byte: u8) {
-        let idx = ((self.state >> 24) as u8 ^ byte) as usize;
-        self.state = (self.state << 8) ^ BZ2_CRC_TABLE[idx];
-    }
-
-    #[inline]
     fn update(&mut self, data: &[u8]) {
         let mut s = self.state;
-        for &b in data {
+        let (chunks, rem) = data.as_chunks::<8>();
+        for c in chunks {
+            let hi = u32::from_be_bytes([c[0], c[1], c[2], c[3]]) ^ s;
+            let lo = u32::from_be_bytes([c[4], c[5], c[6], c[7]]);
+            s = BZ2_CRC_TABLES[7][(hi >> 24) as usize]
+                ^ BZ2_CRC_TABLES[6][((hi >> 16) & 0xff) as usize]
+                ^ BZ2_CRC_TABLES[5][((hi >> 8) & 0xff) as usize]
+                ^ BZ2_CRC_TABLES[4][(hi & 0xff) as usize]
+                ^ BZ2_CRC_TABLES[3][(lo >> 24) as usize]
+                ^ BZ2_CRC_TABLES[2][((lo >> 16) & 0xff) as usize]
+                ^ BZ2_CRC_TABLES[1][((lo >> 8) & 0xff) as usize]
+                ^ BZ2_CRC_TABLES[0][(lo & 0xff) as usize];
+        }
+        for &b in rem {
             let idx = ((s >> 24) as u8 ^ b) as usize;
-            s = (s << 8) ^ BZ2_CRC_TABLE[idx];
+            s = (s << 8) ^ BZ2_CRC_TABLES[0][idx];
         }
         self.state = s;
     }
@@ -447,6 +464,17 @@ impl<'a> FastBitCursor<'a> {
 
     #[inline]
     fn refill(&mut self) {
+        if self.nbits <= 32 && self.pos + 4 <= self.data.len() {
+            let word = u32::from_be_bytes([
+                self.data[self.pos],
+                self.data[self.pos + 1],
+                self.data[self.pos + 2],
+                self.data[self.pos + 3],
+            ]);
+            self.buf = (self.buf << 32) | u64::from(word);
+            self.pos += 4;
+            self.nbits += 32;
+        }
         while self.nbits <= 56 && self.pos < self.data.len() {
             self.buf = (self.buf << 8) | u64::from(self.data[self.pos]);
             self.pos += 1;
@@ -746,8 +774,11 @@ impl Bzip2Core {
             tables.push(HuffTable::build(&lens)?);
         }
 
-        // Decode Huffman + RLE2 + MTF into `self.tt` (low 8 bits = byte).
-        self.tt.clear();
+        // Decode Huffman + RLE2 + MTF into pre-sized `self.tt` (low 8 bits = byte).
+        if self.tt.len() < self.block_size {
+            self.tt.resize(self.block_size, 0);
+        }
+        let mut tt_len = 0usize;
         let mut unzftab = [0u32; 256];
         let mut group_no = 0usize;
         let mut group_pos = 0usize;
@@ -757,7 +788,8 @@ impl Bzip2Core {
         let mut done = false;
 
         let apply_symbol = |sym: usize,
-                            tt: &mut Vec<u32>,
+                            tt: &mut [u32],
+                            tt_len: &mut usize,
                             mtf_list: &mut [u8; 256],
                             unzftab: &mut [u32; 256],
                             run_len: &mut usize,
@@ -773,7 +805,7 @@ impl Bzip2Core {
                 *run_len = run_len
                     .checked_add(add)
                     .ok_or_else(|| ArchiveError::file_format("bzip2 RLE2 run length overflow"))?;
-                if tt.len().saturating_add(*run_len) > block_size {
+                if tt_len.saturating_add(*run_len) > block_size {
                     return Err(ArchiveError::file_format(
                         "bzip2 block exceeds declared block size",
                     ));
@@ -784,8 +816,11 @@ impl Bzip2Core {
 
             if *run_len > 0 {
                 let ch = mtf_list[0];
-                unzftab[usize::from(ch)] += *run_len as u32;
-                tt.resize(tt.len() + *run_len, u32::from(ch));
+                let count = *run_len;
+                unzftab[usize::from(ch)] += count as u32;
+                let end = *tt_len + count;
+                tt[*tt_len..end].fill(u32::from(ch));
+                *tt_len = end;
                 *run_len = 0;
                 *run_shift = 0;
             }
@@ -798,16 +833,43 @@ impl Bzip2Core {
             if idx >= n_in_use {
                 return Err(ArchiveError::file_format("bzip2 MTF symbol out of range"));
             }
-            if tt.len() >= block_size {
+            if *tt_len >= block_size {
                 return Err(ArchiveError::file_format(
                     "bzip2 block exceeds declared block size",
                 ));
             }
             let ch = mtf_list[idx];
-            mtf_list.copy_within(0..idx, 1);
-            mtf_list[0] = ch;
+            match idx {
+                1 => {
+                    mtf_list[1] = mtf_list[0];
+                    mtf_list[0] = ch;
+                }
+                2 => {
+                    mtf_list[2] = mtf_list[1];
+                    mtf_list[1] = mtf_list[0];
+                    mtf_list[0] = ch;
+                }
+                3 => {
+                    mtf_list[3] = mtf_list[2];
+                    mtf_list[2] = mtf_list[1];
+                    mtf_list[1] = mtf_list[0];
+                    mtf_list[0] = ch;
+                }
+                4 => {
+                    mtf_list[4] = mtf_list[3];
+                    mtf_list[3] = mtf_list[2];
+                    mtf_list[2] = mtf_list[1];
+                    mtf_list[1] = mtf_list[0];
+                    mtf_list[0] = ch;
+                }
+                _ => {
+                    mtf_list.copy_within(0..idx, 1);
+                    mtf_list[0] = ch;
+                }
+            }
             unzftab[usize::from(ch)] += 1;
-            tt.push(u32::from(ch));
+            tt[*tt_len] = u32::from(ch);
+            *tt_len += 1;
             Ok(false)
         };
 
@@ -844,6 +906,7 @@ impl Bzip2Core {
                         if apply_symbol(
                             sym,
                             &mut self.tt,
+                            &mut tt_len,
                             &mut mtf_list,
                             &mut unzftab,
                             &mut run_len,
@@ -873,6 +936,7 @@ impl Bzip2Core {
                 if apply_symbol(
                     sym,
                     &mut self.tt,
+                    &mut tt_len,
                     &mut mtf_list,
                     &mut unzftab,
                     &mut run_len,
@@ -883,6 +947,7 @@ impl Bzip2Core {
                 }
             }
         }
+        self.tt.truncate(tt_len);
 
         // Validate orig_ptr and build the inverse BWT successor table in `self.tt`.
         if orig_ptr >= self.tt.len() {
@@ -920,53 +985,75 @@ impl Bzip2Core {
     /// block using incremental RLE1 decoding. Returns `Ok((written, block_done))`.
     fn drain_current_block(&mut self, dst: &mut [u8]) -> ArchiveResult<(usize, bool)> {
         let mut written = 0usize;
+        let tt = self.tt.as_slice();
+        let tt_len = tt.len();
+        let mut t_pos = self.t_pos;
+        let mut bwt_used = self.bwt_used;
+        let mut last_byte = self.last_byte;
+        let mut same_count = self.same_count;
+        let mut repeat_byte = self.repeat_byte;
+        let mut repeat_pending = self.repeat_pending;
+        let mut block_done = false;
 
         while written < dst.len() {
-            if self.repeat_pending > 0 {
-                let take = (dst.len() - written).min(usize::from(self.repeat_pending));
-                let slice = &mut dst[written..written + take];
-                slice.fill(self.repeat_byte);
-                self.block_crc.update(slice);
+            if repeat_pending > 0 {
+                let take = (dst.len() - written).min(usize::from(repeat_pending));
+                dst[written..written + take].fill(repeat_byte);
                 written += take;
-                self.repeat_pending -= take as u16;
+                repeat_pending -= take as u16;
                 continue;
             }
 
-            if self.bwt_used >= self.tt.len() {
-                let computed = self.block_crc.finalize();
-                if computed != self.expected_block_crc {
-                    return Err(ArchiveError::fatal(
-                        ARCHIVE_ERRNO_MISC,
-                        "bzip2 block CRC mismatch",
-                    ));
-                }
-                self.combined_crc = self.combined_crc.rotate_left(1) ^ computed;
-                self.phase = DecoderPhase::BlockHeader;
-                return Ok((written, true));
+            if bwt_used >= tt_len {
+                block_done = true;
+                break;
             }
 
-            let entry = self.tt[self.t_pos as usize];
+            let entry = tt[t_pos as usize];
             let b = (entry & 0xff) as u8;
-            self.t_pos = entry >> 8;
-            self.bwt_used += 1;
+            t_pos = entry >> 8;
+            bwt_used += 1;
 
-            if self.same_count == 4 {
-                self.repeat_byte = self.last_byte;
-                self.repeat_pending = u16::from(b);
-                self.same_count = 0;
+            if same_count == 4 {
+                repeat_byte = last_byte;
+                repeat_pending = u16::from(b);
+                same_count = 0;
                 continue;
             }
 
-            if self.same_count > 0 && b == self.last_byte {
-                self.same_count += 1;
+            if same_count > 0 && b == last_byte {
+                same_count += 1;
             } else {
-                self.last_byte = b;
-                self.same_count = 1;
+                last_byte = b;
+                same_count = 1;
             }
 
             dst[written] = b;
-            self.block_crc.update_byte(b);
             written += 1;
+        }
+
+        self.t_pos = t_pos;
+        self.bwt_used = bwt_used;
+        self.last_byte = last_byte;
+        self.same_count = same_count;
+        self.repeat_byte = repeat_byte;
+        self.repeat_pending = repeat_pending;
+
+        if written > 0 {
+            self.block_crc.update(&dst[..written]);
+        }
+
+        if block_done {
+            let computed = self.block_crc.finalize();
+            if computed != self.expected_block_crc {
+                return Err(ArchiveError::fatal(
+                    ARCHIVE_ERRNO_MISC,
+                    "bzip2 block CRC mismatch",
+                ));
+            }
+            self.combined_crc = self.combined_crc.rotate_left(1) ^ computed;
+            self.phase = DecoderPhase::BlockHeader;
+            return Ok((written, true));
         }
 
         Ok((written, false))
